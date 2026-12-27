@@ -21,7 +21,9 @@ from agent.context_compressor import (
     _build_anchor_index,
     _LEAN_RECOVERY_HEADING,
     _LEAN_SESSION_LOG_HEADING,
+    _LEAN_USER_MESSAGES_HEADING,
 )
+from agent.model_metadata import estimate_tokens_rough
 
 
 def _mk_compressor(**overrides):
@@ -142,6 +144,28 @@ class TestLeanSingleAuxiliaryCall:
         assert _LEAN_ANCHOR_HEADING in summary
         assert _LEAN_RECOVERY_HEADING in summary
         assert "session_search" in summary
+
+    @pytest.mark.parametrize("fallback", [False, True])
+    @pytest.mark.parametrize("lines", [240, 2_000])
+    def test_lean_quotes_fit_after_rendering_and_keep_the_latest_correction(self, fallback, lines):
+        c = _mk_compressor()
+        turns = [{"role": "user", "content": f"step {i}\n" + "检查\n" * 240} for i in range(8)]
+        turns.append({"role": "user", "content": "Final review\n" + "检查\n" * lines + "不要发布。"})
+        budget = c._compute_summary_budget(turns)
+        with patch("agent.context_compressor.call_llm", return_value=_llm_response(SUMMARY_BODY)) as llm:
+            summary = c._build_static_fallback_summary(turns) if fallback else c._generate_summary(turns)
+        assert llm.call_count == (0 if fallback else 1)
+        start = summary.index("\n\n" + _LEAN_USER_MESSAGES_HEADING)
+        end = summary.index("\n\n" + _LEAN_RECOVERY_HEADING, start)
+        quotes = summary[start:end]
+        assert estimate_tokens_rough(repr(quotes)) <= budget
+        assert "> Final review" in quotes and "> 不要发布。" in quotes
+        assert "> step 0" not in quotes
+        if lines == 240:
+            assert "> step 7" in quotes
+        else:
+            assert "chars omitted" in quotes
+        assert "session_search" in summary[end:]
 
     def test_oversized_region_sampled_not_split_into_more_requests(self):
         c = _mk_compressor()

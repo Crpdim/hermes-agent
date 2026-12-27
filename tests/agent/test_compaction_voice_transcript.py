@@ -60,12 +60,15 @@ def test_verbatim_block_quotes_spoken_lines_once_and_no_other_view_carries_them(
     def row(said, transcript):
         return {"role": "user", "content": said, "display_metadata": {_KEY: transcript, "title_preview": said}}
     # Oldest first; windows overlap, and the newest one ends on a line the older one also holds.
-    turns = [row("ok", f"{_CALL}\nUser: budget\nUser: ok"), row("budget", f"{_CALL}\nUser: budget")]
+    call = _CALL + "\nUser: Check https://example.invalid/?access_token=fixture-token"
+    turns = [row("ok", f"{call}\nUser: budget\nUser: ok"), row("budget", f"{call}\nUser: budget")]
 
     block = _build_verbatim_user_section(turns)
 
     assert "Spoken in the live voice call" in block
     assert block.count("User: under two thousand dollars") == 1
+    assert block.count("User: Check") == 1  # compare the original lines before redaction
+    assert "fixture-token" not in block
     assert block.count("User: budget") == 1  # the newest window's last line dedupes the older copy
     assert "Voice assistant:" not in block
 

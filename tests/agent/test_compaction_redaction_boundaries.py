@@ -112,6 +112,22 @@ def test_fallback_summary_redacts_secrets():
     _assert_clean(summary)
 
 
+def test_shortened_user_quotes_mask_config_values_before_adding_quote_prefixes():
+    c = _compressor()
+    value = "not-a-real-" + "password-123456"
+    config = (
+        "backend:\n  base_url: https://example.invalid/\n  allowlist:\n"
+        + "".join(f"    - source-{i:03}.example.invalid\n" for i in range(140))
+        + f"  password: {value}\nDo not publish."
+    )
+    turns = [{"role": "user", "content": config}]
+    with patch("agent.context_compressor.call_llm", return_value=_response("Review the config.")):
+        summary = c._generate_summary(turns)
+    assert "> Do not publish." in summary
+    assert ">   password:" in summary
+    assert value not in summary
+
+
 def test_summary_output_redacts_llm_echoed_secrets():
     c = _compressor()
     leaked = f"Summary leaked OPENAI_API_KEY {SECRET} and {OAUTH_URL}"
