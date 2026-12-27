@@ -11,13 +11,14 @@ from tools.session_search_tool import session_search
 
 
 @pytest.mark.parametrize("sort", [None, "newest", "oldest"])
-def test_archived_segments_cost_a_constant_number_of_index_scans(tmp_path, sort):
+@pytest.mark.parametrize("query", ["kraken", "向量数据库 AND AI", "向量数据库é OR AI"])
+def test_archived_segments_cost_a_constant_number_of_index_scans(tmp_path, sort, query):
     scans = {}
     for size in (3, 9):
         with open_persistence(profile_scope(home=tmp_path / str(size)), eager=True) as db:
             for i in range(size):
                 seed_session(db, f"seg{i}", "cli", **({"parent_session_id": f"seg{i - 1}"} if i else {}))
-                seed_messages(db, f"seg{i}", {"role": "user", "content": f"kraken step {i}"})
+                seed_messages(db, f"seg{i}", {"role": "user", "content": f"kraken 向量数据库É AI step {i}"})
                 if i < size - 1:
                     db.messages.compact(f"seg{i}", [NewMessage(role="assistant", content="summary")])
                     db.sessions.end(f"seg{i}", "compression")
@@ -33,10 +34,28 @@ def test_archived_segments_cost_a_constant_number_of_index_scans(tmp_path, sort)
                         conn.set_trace_callback(None)
                 return real(run)
             holder._read_retrying_ioerr = traced
-            out = json.loads(session_search(query="kraken", session_id=f"seg{size - 1}", limit=10, sort=sort, persistence=db))
+            out = json.loads(session_search(query=query, session_id=f"seg{size - 1}", limit=10, sort=sort, persistence=db))
             assert sorted(r["session_id"] for r in out["results"]) == [f"seg{i}" for i in range(size)]
             scans[size] = len(seen)
     assert scans[3] == scans[9] > 0
+
+
+@pytest.mark.parametrize("op", ["AND", "OR", "NOT"])
+@pytest.mark.parametrize("offset", [-1, 1])
+def test_mixed_cjk_pages_match_individual_archive_searches(tmp_path, op, offset):
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as db:
+        for sid in ("a", "b"):
+            seed_session(db, sid, "cli")
+            seed_messages(db, sid, *({"role": "user", "content": text}
+                          for text in ("向量数据库", "AI", "向量数据库 AI") * 2))
+            db.messages.compact(sid, [NewMessage(role="assistant", content="summary")])
+
+        def page(owner):
+            hits = db.search.search_messages(f"向量数据库 {op} AI", compacted_in_session=owner, limit=1, offset=offset)
+            return [h.message_id for h in hits]
+
+        assert page(["b", "a"]) == [*page("b"), *page("a")]
+        assert len(page(["b", "a"])) == 2
 
 
 def test_each_session_keeps_its_own_zero_result_retry(tmp_path):

@@ -213,6 +213,14 @@ def _lex(text: str) -> list[Any]:
     return out
 
 
+def _adjacent_terms(terms: list[Any]) -> Any:
+    """Keep a long run of implicit ANDs below the recursion limit when matching."""
+    if len(terms) == 1:
+        return terms[0]
+    mid = len(terms) // 2
+    return _Node("AND", _adjacent_terms(terms[:mid]), _adjacent_terms(terms[mid:]))
+
+
 def parse_query(text: str) -> Any:
     """The query tree: adjacent phrases bind tightest, then ``NOT``, ``AND``, ``OR``; all left-associative."""
     items = _lex(text)
@@ -221,13 +229,12 @@ def parse_query(text: str) -> Any:
     def level(operator: Optional[str]) -> Any:
         nonlocal position
         if operator is None:
-            node = None
+            start = position
             while position < len(items) and isinstance(items[position], _Phrase):
-                node = items[position] if node is None else _Node("AND", node, items[position])
                 position += 1
-            if node is None:
+            if start == position:
                 raise QuerySyntaxError("operand expected")
-            return node
+            return _adjacent_terms(items[start:position])
         lower = {"OR": "AND", "AND": "NOT", "NOT": None}[operator]
         node = level(lower)
         while position < len(items) and items[position] == operator:
@@ -261,10 +268,9 @@ def _word_hits(phrase: _Phrase, text: str) -> list[tuple[int, int]]:
 
 
 def _substring_hits(phrase: _Phrase, text: str) -> list[tuple[int, int]]:
-    """Spans of ``phrase`` in ``text`` as a case-folded substring; a phrase under three characters matches without a span."""
-    if len(phrase.text) < 3:
-        return [(0, 0)]
-    needle, haystack = fold_chars(phrase.text), fold_chars(text)
+    """Short operands use ASCII folding on the stored text, including past an embedded NUL."""
+    fold = _ascii_lower if len(phrase.text) < 3 else fold_chars
+    needle, haystack = fold(phrase.text), fold(text)
     return [(m.start(), m.end()) for m in re.finditer(re.escape(needle), haystack)]
 
 
@@ -318,7 +324,7 @@ def word_snippet(columns: Sequence[str], phrases: Sequence[_Phrase]) -> str:
 def substring_snippet(columns: Sequence[str], phrases: Sequence[_Phrase]) -> str:
     """The first column holding a substring match of ``phrases``, matches marked; long text cut to about 40 characters around the first."""
     for text in columns:
-        spans = [span for phrase in phrases for span in _substring_hits(phrase, text) if span[1] > span[0]]
+        spans = [span for phrase in phrases if len(phrase.text) >= 3 for span in _substring_hits(phrase, text)]
         if not spans:
             continue
         if len(text) <= _SNIPPET_TOKENS + 2:
@@ -332,7 +338,7 @@ def like_snippet(content: Optional[str], term: str) -> Optional[str]:
     if content is None:
         return None
     start = max(1, content.find(term) + 1 - 40)
-    return content[start - 1 : start - 1 + 120]
+    return like_text(content)[start - 1 : start - 1 + 120]
 
 
 def like_boolean(query: str) -> tuple[list[list[tuple[str, bool]]], Optional[str]]:
@@ -657,16 +663,35 @@ def _tool_route(pool: list[_Row], text: str, sort: SearchSort, limit: int, offse
     return [(row, like_snippet(row.content, first)) for row in _page(_scanned(matched, sort), limit, offset)]
 
 
+def _indexed_cjk_route(pool: list[_Row], units: list[str], sort: SearchSort, limit: int, offset: int) -> list[tuple[_Row, Optional[str]]]:
+    """Model Boolean matching independently of which terms the index can look up."""
+    if any("\x00" in unit or unit == '""' for unit in units):
+        return []
+    try:
+        tree = parse_query(" ".join(t if t in _OPERATORS or t.startswith('"') else f'"{t}"' for t in units))
+    except QuerySyntaxError:
+        return []
+    if not any(t not in _OPERATORS and len(t.strip('"')) < 3 for t in units):
+        return _substring_route(pool, tree, sort, limit, offset)
+    positive = True
+    for token in units:
+        if token in _OPERATORS:
+            positive = token != "NOT"
+        elif positive and len(token.strip('"')) >= 3 and "OR" not in units:
+            return _substring_route(pool, tree, sort, limit, offset)
+
+    matched = [row for row in pool if row.substring_indexed() and matched_phrases(tree, row.substring_columns(), _substring_hits)]
+    return [(row, like_snippet(row.content, units[0].strip('"'))) for row in _page(_scanned(matched, sort), limit, offset)]
+
+
 def _cjk_route(pool: list[_Row], text: str, unindexed: bool, sort: SearchSort, limit: int, offset: int) -> list[tuple[_Row, Optional[str]]]:
     """CJK text: the substring index when every CJK word has three or more CJK characters, else any word by LIKE, newest first."""
-    raw = _strip_cjk_wildcards(text).strip('"').strip()
+    cleaned = _strip_cjk_wildcards(text)
+    raw = cleaned.strip('"').strip()
     tokens = _non_operator_tokens(raw)
     short = any(_count_cjk(token) < 3 for token in tokens if any(_is_cjk(char) for char in token))
     if _count_cjk(raw) >= 3 and not short and not unindexed:
-        try:
-            return _substring_route(pool, parse_query(_quote_tokens(raw)), sort, limit, offset)
-        except QuerySyntaxError:
-            pass
+        return _indexed_cjk_route(pool, re.findall(r'"[^"]*"|[^\s"]+', cleaned), sort, limit, offset)
     terms = tokens or [raw]
     matched = [row for row in pool if any(like_contains(column, term) for term in terms for column in row.like_columns())]
     ordered = sorted(matched, key=lambda r: (r.timestamp, r.id), reverse=True)

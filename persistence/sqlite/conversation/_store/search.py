@@ -470,6 +470,91 @@ def _trigram_route_ok(holder: StoreHolder, raw_query: str) -> bool:
             and holder._trigram_available)
 
 
+@dataclass(frozen=True)
+class _IndexQuery:
+    """An index lookup and any further checks that must precede ranking and paging."""
+    table: str
+    match: str
+    predicate: str = ""
+    operands: tuple[str, ...] = ()
+    anchor: str = ""
+
+    def selection(self, order_by: str) -> tuple[str, str, str]:
+        if self.match:
+            return (f"snippet({self.table}, -1, '>>>', '<<<', '...', 40) AS snippet",
+                    f"{self.table} JOIN messages m ON m.id = {self.table}.rowid", order_by)
+        order = "ASC" if order_by == _FTS_ORDER_BY["oldest"] else "DESC"
+        return _LIKE_SNIPPET_SQL, "messages m", f"ORDER BY m.timestamp {order}, m.id {order}"
+
+    def conditions(self) -> tuple[list[str], list]:
+        if self.match:
+            where, params = [f"{self.table} MATCH ?"], [self.match]
+        else:
+            # An OR branch (or the left side of NOT) may match by short terms alone.
+            # Keep the scope of messages_fts_trigram_src even without an outer MATCH.
+            where, params = ["m.role <> 'tool'", fts_trigram_session_sql("s")], []
+        if self.predicate:
+            where.append(f"({self.predicate})")
+            params.extend(self.operands)
+        return where, params
+
+
+_STORED_SUBSTRING = "(instr(lower(coalesce(m.content, '')), lower(?)) OR instr(lower(coalesce(m.tool_name, '')), lower(?)))"
+
+
+def _cjk_index_query(query: str) -> Optional[_IndexQuery]:
+    """FTS5 cannot match a one- or two-character operand. Keep mandatory long
+    terms in MATCH and apply the remaining Boolean expression on the same rows."""
+    tokens = re.findall(r'"[^"]*"|[^\s"]+', query)
+    if "\x00" in query or '""' in tokens:
+        return None
+
+    # Implicit AND binds more tightly than NOT: A NOT B C excludes (B AND C).
+    groups: list[tuple[str, list[str]]] = [("AND", [])]
+    for token in tokens:
+        if token in _FTS_OPERATORS:
+            if not groups[-1][1]:
+                return None
+            groups.append((token, []))
+        else:
+            groups[-1][1].append(token.strip('"'))
+    if not groups[-1][1]:
+        return None
+    if all(len(term) >= 3 for _, terms in groups for term in terms):
+        # Keep a quoted phrase intact: "向量数据库 AI" is one indexable operand.
+        quoted = (t if t in _FTS_OPERATORS or t.startswith('"') else f'"{t}"' for t in tokens)
+        return _IndexQuery("messages_fts_trigram", " ".join(quoted))
+
+    disjunction = "OR" in tokens
+    required: list[str] = []
+    clauses: list[str] = []
+    params: list[str] = []
+    for op, terms in groups:
+        checks = []
+        mandatory = not disjunction and op != "NOT"
+        # On a scan, uncased text (e.g. 向量数据库) can be checked in the
+        # session itself. Use the index for Unicode folding when it matters.
+        indexed = [t for t in terms if len(t) >= 3 and (mandatory or t.lower() != t.upper())]
+        if indexed:
+            long_terms = " ".join(f'"{t}"' for t in indexed)
+            if mandatory:
+                required.append(long_terms)
+            else:
+                checks.append("m.id IN (SELECT rowid FROM messages_fts_trigram WHERE messages_fts_trigram MATCH ?)")
+                params.append(long_terms)
+        # A capped query can still exceed SQLite's 1,000-level expression limit.
+        stored = list(dict.fromkeys(t for t in terms if t not in indexed))
+        for start in range(0, len(stored), 32):
+            chunk = stored[start:start + 32]
+            checks.append("(" + " AND ".join([_STORED_SUBSTRING] * len(chunk)) + ")")
+            params.extend(value for term in chunk for value in (term, term))
+        if checks:
+            if clauses:
+                clauses.append("OR" if op == "OR" else "AND")
+            clauses.append(("NOT " if op == "NOT" else "") + f"({' AND '.join(checks)})")
+    return _IndexQuery("messages_fts_trigram", " ".join(required), " ".join(clauses), tuple(params), groups[0][1][0])
+
+
 def _describe_search_path(holder: StoreHolder, query: str) -> str:
     """Best-effort name of the routing path a query takes (log-only)."""
     try:
@@ -480,25 +565,26 @@ def _describe_search_path(holder: StoreHolder, query: str) -> str:
             return "empty"
         if not _contains_cjk(sanitized):
             return "fts5"
-        raw = sanitized.strip('"').strip()
-        return "trigram" if _trigram_route_ok(holder, raw) else "like_scan"
+        raw = _strip_cjk_wildcards(sanitized)
+        if not _trigram_route_ok(holder, raw):
+            return "like_scan"
+        plan = _cjk_index_query(raw)
+        return "trigram" if plan and plan.match else "trigram_scan"
     except Exception:  # health: allow BLE001 -- the route is diagnostic; a failure reads unknown
         return "unknown"
 
 
-def _fts_match_sql(table: str, match_query: str, order_by_sql: str, *, limit: int, offset: int,
+def _fts_match_sql(plan: _IndexQuery, order_by_sql: str, *, limit: int, offset: int,
                    conn=None, **filters) -> tuple[str, list]:
     """MATCH query + params against one FTS5 index joined to messages/sessions."""
-    where = [f"{table} MATCH ?"]
-    params: list = [match_query]
+    where, params = plan.conditions()
     _search_filter_clauses(where, params, **filters)
     where.extend(_one_copy_terms(where, conn))
     params.extend([limit, offset])
-    sql = _search_select_sql(
-        f"snippet({table}, -1, '>>>', '<<<', '...', 40) AS snippet",
-        f"{table}\n            JOIN messages m ON m.id = {table}.rowid", where, order_by_sql, "LIMIT ? OFFSET ?", conn,
-    )
-    return sql, params
+    snippet, source, order_by_sql = plan.selection(order_by_sql)
+    if not plan.match:
+        params.insert(0, plan.anchor)
+    return _search_select_sql(snippet, source, where, order_by_sql, "LIMIT ? OFFSET ?", conn), params
 
 
 class _FtsBackfillPending(Exception):
@@ -543,18 +629,20 @@ def _attribute_ranked_corruption(
     return exc
 
 
-def _fts_match_read(holder: StoreHolder, table: str, match_query: str, order_by_sql: str, **kwargs) -> list[dict[str, Any]]:
+def _fts_match_read(holder: StoreHolder, plan: _IndexQuery, order_by_sql: str, **kwargs) -> list[dict[str, Any]]:
     """One MATCH read whose corruption error is attributed inside ``_read_retrying_ioerr``'s callback,
     before the storage-health latch sees it (see ``_attribute_ranked_corruption``). A probe IOERR that
     outlasts the retry budget is published and raised here as the original, unattributed error."""
     def read(conn: sqlite3.Connection) -> list[sqlite3.Row]:
-        sql, params = _fts_match_sql(table, match_query, order_by_sql, conn=conn, **kwargs)
+        sql, params = _fts_match_sql(plan, order_by_sql, conn=conn, **kwargs)
         try:
             return conn.execute(sql, params).fetchall()
         except sqlite3.OperationalError:
             raise
         except sqlite3.DatabaseError as exc:
-            attributed = _attribute_ranked_corruption(conn, table, match_query, order_by_sql, exc)
+            if not plan.match:
+                raise  # no ranked sorter to mask the original error
+            attributed = _attribute_ranked_corruption(conn, plan.table, plan.match, order_by_sql, exc)
             if attributed is exc:
                 raise
             raise attributed from exc
@@ -591,14 +679,14 @@ def _detach_fts_for_search(holder: StoreHolder, exc: sqlite3.DatabaseError) -> b
     return True
 
 
-def _match_rows(holder: StoreHolder, table: str, match_query: str, order_by_sql: str, *, fail_open: Optional[str] = None,
+def _match_rows(holder: StoreHolder, plan: _IndexQuery, order_by_sql: str, *, fail_open: Optional[str] = None,
                 operational_debug: Optional[str] = None, **kwargs) -> Optional[list[dict[str, Any]]]:
-    """Run one MATCH against *table*; ``None`` when the query cannot execute (tokenizer /
+    """Run one index query; ``None`` when the query cannot execute (tokenizer /
     syntax, or any other ``OperationalError``) and, with *fail_open*, after a corruption-class
     ``DatabaseError`` detached the derived indexes; the caller decides the fallback. A live
     search never runs the unbounded rebuild. Other ``DatabaseError``s propagate."""
     try:
-        return _fts_match_read(holder, table, match_query, order_by_sql, **kwargs)
+        return _fts_match_read(holder, plan, order_by_sql, **kwargs)
     except sqlite3.OperationalError:
         if operational_debug:
             logger.debug(operational_debug, exc_info=True)
@@ -870,7 +958,7 @@ def _search_messages_impl(
     return _finalize_search_matches(holder, matches, result_fields=result_fields)
 
 
-def _left_live_attempts(holder: StoreHolder, query: str, filters: Mapping[str, Any]) -> Optional[list[tuple[str, str]]]:
+def _left_live_attempts(holder: StoreHolder, query: str, filters: Mapping[str, Any]) -> Optional[list[_IndexQuery]]:
     """The (index, MATCH) sequence ``_search_indexed`` tries for one session, each step only when the previous
     matched nothing; None when a stored-row scan answers, which the session index already bounds."""
     if filters["role_filter"] and "tool" in filters["role_filter"]:
@@ -879,14 +967,15 @@ def _left_live_attempts(holder: StoreHolder, query: str, filters: Mapping[str, A
     if holder._fts_stale or not holder._fts_enabled:
         return None
     if _contains_cjk(query):
-        raw = _strip_cjk_wildcards(query).strip('"').strip()
+        raw = _strip_cjk_wildcards(query)
         unindexed = any(src in FTS_TRIGRAM_EXCLUDED_SOURCES for src in filters["source_filter"] or ())
-        return [("messages_fts_trigram", _quote_fts_tokens(raw))] if _trigram_route_ok(holder, raw) and not unindexed else None
-    attempts = [("messages_fts", query)]
+        plan = _cjk_index_query(raw) if _trigram_route_ok(holder, raw) and not unindexed else None
+        return [plan] if plan else None
+    attempts = [_IndexQuery("messages_fts", query)]
     if holder._trigram_available and _trigram_eligible_tokens(query):
-        attempts.append(("messages_fts_trigram", _quote_fts_tokens(query.strip('"').strip())))
+        attempts.append(_IndexQuery("messages_fts_trigram", _quote_fts_tokens(query.strip('"').strip())))
     if (relaxed := _or_relaxed_query(query)) is not None:
-        attempts.append(("messages_fts", relaxed))
+        attempts.append(_IndexQuery("messages_fts", relaxed))
     return attempts
 
 
@@ -894,6 +983,7 @@ def _search_left_live_pages(holder: StoreHolder, query: str, owners: list[str], 
                             sort: Optional[str], fields: Optional[Collection[str]], **filters) -> list[dict[str, Any]]:
     """``compacted_in_session`` for several sessions: each one's own page, joined in the given order. A MATCH visits
     every hit in the store before the session filter, so one ranked pass serves all the sessions instead of one each."""
+    offset = max(0, offset)  # Python slices must agree with SQLite OFFSET.
     owners = [sid for sid in owners if holder._read_one(
         "SELECT 1 FROM messages WHERE session_id = ? AND active = 0 LIMIT 1", (sid,)) is not None]
     sanitized = _sanitize_fts5_query(query)
@@ -904,17 +994,17 @@ def _search_left_live_pages(holder: StoreHolder, query: str, owners: list[str], 
         if _meta_row(conn, "fts_rebuild_high_water") is not None:
             raise _FtsBackfillPending
         pages: dict[str, list[dict[str, Any]]] = {}
-        for table, match_query in attempts or ():
+        for plan in attempts or ():
             if not (waiting := [sid for sid in owners if sid not in pages]):
                 break
-            where, params = [f"{table} MATCH ?"], [match_query]
+            where, params = plan.conditions()
             _search_filter_clauses(where, params, compacted_in_session=waiting, **filters)
             where.extend(_one_copy_terms(where, conn))
-            source = f"{table} JOIN messages m ON m.id = {table}.rowid"
+            snippet, source, order = plan.selection(order_by)
             ranked: dict[str, list[int]] = {}
             unfilled = len(waiting)
             for row in conn.execute(f"SELECT m.id, m.session_id FROM {source} JOIN sessions s ON s.id = m.session_id "
-                                    f"WHERE {' AND '.join(where)} {order_by}", params):
+                                    f"WHERE {' AND '.join(where)} {order}", params):
                 ids = ranked.setdefault(row[1], [])
                 ids.append(row[0])
                 if len(ids) == offset + limit and not (unfilled := unfilled - 1):
@@ -922,10 +1012,14 @@ def _search_left_live_pages(holder: StoreHolder, query: str, owners: list[str], 
             chosen = {sid: page for sid, ids in ranked.items() if (page := ids[offset:offset + limit])}
             wanted = [i for page in chosen.values() for i in page]
             # Snippets only for the rows a page keeps.
-            rows = {row["id"]: dict(row) for start in range(0, len(wanted), 500) for row in conn.execute(_search_select_sql(
-                f"snippet({table}, -1, '>>>', '<<<', '...', 40) AS snippet", source,
-                [f"{table} MATCH ?", f"{table}.rowid IN ({','.join('?' for _ in wanted[start:start + 500])})"], "", ""),
-                (match_query, *wanted[start:start + 500]))}
+            rows = {}
+            for start in range(0, len(wanted), 500):
+                chunk = wanted[start:start + 500]
+                key = f"{plan.table}.rowid" if plan.match else "m.id"
+                selected = [f"{plan.table} MATCH ?"] if plan.match else []
+                selected.append(f"{key} IN ({','.join('?' for _ in chunk)})")
+                sql = _search_select_sql(snippet, source, selected, "", "")
+                rows.update((row["id"], dict(row)) for row in conn.execute(sql, (plan.match or plan.anchor, *chunk)))
             pages.update({sid: [rows[i] for i in page] for sid, page in chosen.items()})
         return pages
 
@@ -955,7 +1049,7 @@ def _search_indexed(holder: StoreHolder, query: str, route: _SearchRoute) -> lis
         matches = _search_cjk(holder, query, wants_unindexed_rows, route)
     else:
         try:
-            matches = _fts_match_read(holder, "messages_fts", query, **route)
+            matches = _fts_match_read(holder, _IndexQuery("messages_fts", query), **route)
         except sqlite3.OperationalError:
             return []  # FTS5 syntax error despite sanitization
         except sqlite3.DatabaseError as exc:
@@ -976,7 +1070,7 @@ def _search_indexed(holder: StoreHolder, query: str, route: _SearchRoute) -> lis
     if not matches and not is_cjk and not (bool(role_filter) and "tool" in role_filter):
         fb_query = _quote_fts_tokens(query.strip('"').strip())
         if holder._trigram_available and _trigram_eligible_tokens(query):
-            matches = _match_rows(holder, "messages_fts_trigram", fb_query, fail_open="Trigram", **route) or matches
+            matches = _match_rows(holder, _IndexQuery("messages_fts_trigram", fb_query), fail_open="Trigram", **route) or matches
 
     # OR-relaxed retry: the implicit AND between terms means a paraphrased multi-word query
     # misses a stored sentence that lacks even ONE word ("when does Sarah like her standup
@@ -989,7 +1083,7 @@ def _search_indexed(holder: StoreHolder, query: str, route: _SearchRoute) -> lis
     if not matches and not is_cjk and not holder._fts_stale:
         relaxed = _or_relaxed_query(query)
         if relaxed is not None:
-            matches = _match_rows(holder, "messages_fts", relaxed, fail_open="OR-relaxed",
+            matches = _match_rows(holder, _IndexQuery("messages_fts", relaxed), fail_open="OR-relaxed",
                                        operational_debug="OR-relaxed FTS retry failed; keeping empty result",
                                        **route) or matches
     return matches
@@ -1000,12 +1094,15 @@ def _search_cjk(holder: StoreHolder, query: str, wants_unindexed_rows: bool, rou
     missed phrases). Trigram serves >=3 CJK chars per token unless the query wants rows it
     excludes (role='tool', cron/subagent sources); everything else is a LIKE substring scan
     with one clause per non-operator token so "广西 OR 桂林 OR 漓江" matches each term."""
-    raw_query = _strip_cjk_wildcards(query).strip('"').strip()
-    match_query = _quote_fts_tokens(raw_query)
-    if _trigram_route_ok(holder, raw_query) and not wants_unindexed_rows:
-        matches = _match_rows(holder, "messages_fts_trigram", match_query, fail_open="Trigram", **route)
+    cleaned = _strip_cjk_wildcards(query)
+    if _trigram_route_ok(holder, cleaned) and not wants_unindexed_rows:
+        plan = _cjk_index_query(cleaned)
+        if plan is None:
+            return []
+        matches = _match_rows(holder, plan, fail_open="Trigram", **route)
         if matches is not None:
             return matches
+    raw_query = cleaned.strip('"').strip()
     non_op_tokens = _non_operator_tokens(raw_query) or [raw_query]
     like_params: list = [p for tok in non_op_tokens for p in _like_params(tok)]
     like_where = [f"({' OR '.join([_LIKE_ANY_COLUMN_SQL] * len(non_op_tokens))})"]

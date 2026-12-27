@@ -203,6 +203,71 @@ def test_long_cjk_text_matches_substrings_of_indexed_rows(backend, scope_a):
     assert set(ids(backend, scope_a, "桂林")) == {rows[2], rows[6], rows[7], child, *seeded.values()}
 
 
+def test_short_terms_beside_long_cjk_words_keep_the_boolean_expression(backend, scope_a):
+    rows = seed_rows(backend, scope_a, "mixed", [
+        ("user", "向量数据库 and ai"), ("user", "向量数据库"), ("user", "AI"), ("user", "other"),
+        ("assistant", "向量数据库", "ask_AI"), ("user", "向量数据库 API"), ("user", "向量数据库 AI v2"),
+    ])
+    cases = {
+        "向量数据库 AND AI": [0, 4, 6], "AI 向量数据库": [0, 4, 6], '向量数据库* AND "ai"': [0, 4, 6],
+        '"向量数据库" OR AI*': [0, 1, 2, 4, 5, 6], "向量数据库 NOT AI": [1, 5], "AI NOT 向量数据库": [2],
+        "向量数据库 NOT AI v2": [0, 1, 4, 5], "向量数据库 AND AI NOT v2": [0, 4],
+        "AI NOT 向量数据库 OR 向量数据库 API": [2, 5], "向量数据库 AND v": [6],
+        "向量数据库 AND API": [5], "向量数据库 OR NOT AI": [],
+    }
+    for query, expected in cases.items():
+        # CONTRACT: a short operand must actually occur in the content or tool name, even under NOT.
+        assert ids(backend, scope_a, query, sort=OLDEST) == [rows[i] for i in expected], query
+
+
+def test_mixed_cjk_terms_respect_phrase_boundaries_and_the_query_cap(backend, scope_a):
+    rows = seed_rows(backend, scope_a, "phrases", [
+        ("user", "向量数据库 AI*"), ("user", "AI 向量数据库"), ("user", "向量数据库"), ("user", "other"),
+    ])
+    # CONTRACT: a quoted phrase is one operand; a star inside quotes is literal.
+    assert ids(backend, scope_a, '"向量数据库 AI"') == rows[:1]
+    assert ids(backend, scope_a, '向量数据库 AND "AI*"') == rows[:1]
+    assert set(ids(backend, scope_a, '向量数据库"AI"')) == set(rows[:2])
+    assert ids(backend, scope_a, "向量数据库 OR NOT abc") == []
+    for invalid in ('""', '"\x00A"', "a\x00b"):
+        assert ids(backend, scope_a, "向量数据库 OR " + invalid) == []
+    # CONTRACT: many adjacent short operands below the query length cap must still be searchable.
+    assert set(ids(backend, scope_a, "向量数据库" + " a" * 1000)) == set(rows[:2])
+
+
+def test_short_operands_are_literal_in_both_substring_columns(backend, scope_a):
+    search = backend.open(scope_a).search
+    rows = seed_rows(backend, scope_a, "stored", [
+        ("user", "向量数据库 1%"), ("assistant", "向量数据库", "on_disk"), ("user", "向量数据库"),
+    ])
+    # CONTRACT: characters special to LIKE do not act as wildcards.
+    assert ids(backend, scope_a, "向量数据库 AND %") == rows[:1]
+    assert ids(backend, scope_a, "向量数据库 AND _") == rows[1:2]
+    structured = search.seed_message("stored", "assistant", [{"type": "text", "text": "AI"}],
+                                     tool_name="向量数据库", timestamp=T0 + 8)
+    # CONTRACT: short terms also match past the NUL prefix of stored structured content.
+    assert ids(backend, scope_a, "向量数据库 AND AI") == [structured]
+
+
+def test_mixed_cjk_search_checks_index_scope_before_paging(backend, scope_a):
+    search = backend.open(scope_a).search
+    rows = seed_rows(backend, scope_a, "own", [
+        ("user", "向量数据库 AI"), ("user", "AI"), ("user", "向量数据库"), ("tool", "向量数据库 AI"),
+    ])
+    search.seed_message("own", "assistant", "absent", timestamp=T0 + 6, tool_calls=(
+        {"id": "c1", "type": "function", "function": {"name": "AI", "arguments": "{}"}},))
+    for source in ("cron", "subagent"):
+        seed_rows(backend, scope_a, source, [("user", "向量数据库 AI")], source=source, start=10)
+    search.seed_session("child", source="cli", started_at=T0, delegate_child=True)
+    search.seed_message("child", "user", "向量数据库 AI", timestamp=T0 + 20)
+    # CONTRACT: adding a short operand does not admit tool rows, tool-call JSON or excluded sessions.
+    assert ids(backend, scope_a, "向量数据库 OR AI", sort=NEWEST) == rows[2::-1]
+    assert ids(backend, scope_a, "向量数据库 OR AI", sort=OLDEST, limit=1, offset=1) == rows[1:2]
+    assert ids(backend, scope_a, "向量数据库 AND AI", sort=NEWEST, limit=1) == rows[:1]
+    assert ids(backend, scope_a, "向量数据库 AND AI", role_filter=["tool"]) == [rows[3]]
+    assert ids(backend, scope_a, "向量数据库 OR AI", session_ids=[]) == []
+
+
 # ── search_messages: filters, order and paging ────────────────────────────────
 
 
