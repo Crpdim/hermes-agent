@@ -15,7 +15,7 @@ from unittest.mock import patch, MagicMock
 
 import pytest
 
-from agent.context_compressor import (
+from agent.compaction.context_compressor import (
     ContextCompressor,
     _LEAN_ANCHOR_HEADING,
     _build_anchor_index,
@@ -23,7 +23,7 @@ from agent.context_compressor import (
     _LEAN_SESSION_LOG_HEADING,
     _LEAN_USER_MESSAGES_HEADING,
 )
-from agent.model_metadata import estimate_tokens_rough
+from agent.model_metadata import estimate_messages_tokens_rough, estimate_tokens_rough
 
 
 def _mk_compressor(**overrides):
@@ -37,7 +37,7 @@ def _mk_compressor(**overrides):
     )
     kwargs.update(overrides)
     with patch(
-        "agent.context_compressor.get_model_context_length", return_value=100_000
+        "agent.compaction.context_compressor.get_model_context_length", return_value=100_000
     ):
         c = ContextCompressor(**kwargs)
         _ = c.context_length
@@ -121,7 +121,7 @@ class TestLeanSingleAuxiliaryCall:
         c = _mk_compressor()
         turns = _big_region()
         with patch(
-            "agent.context_compressor.call_llm",
+            "agent.compaction.context_compressor.call_llm",
             return_value=_llm_response(SUMMARY_BODY),
         ) as main_call, patch(
             "agent.auxiliary_client.call_llm",
@@ -137,7 +137,7 @@ class TestLeanSingleAuxiliaryCall:
         c = _mk_compressor()
         turns = _big_region(n_rounds=5)
         with patch(
-            "agent.context_compressor.call_llm",
+            "agent.compaction.context_compressor.call_llm",
             return_value=_llm_response(SUMMARY_BODY),
         ):
             summary = c._generate_summary(turns)
@@ -159,7 +159,7 @@ class TestLeanSingleAuxiliaryCall:
         turns.append({"role": "user", "content": current})
         c._restated_inflight_row = turns[-1]
         budget = c._compute_summary_budget(turns)
-        with patch("agent.context_compressor.call_llm", return_value=_llm_response(SUMMARY_BODY)) as llm:
+        with patch("agent.compaction.context_compressor.call_llm", return_value=_llm_response(SUMMARY_BODY)) as llm:
             summary = c._build_static_fallback_summary(turns) if fallback else c._generate_summary(turns)
         assert llm.call_count == (0 if fallback else 1)
         start = summary.index("\n\n" + _LEAN_USER_MESSAGES_HEADING)
@@ -175,11 +175,39 @@ class TestLeanSingleAuxiliaryCall:
             assert "> step 4" in quotes  # Falls out if the restated request is removed before budgeting.
         assert ("session_search" in footer) == has_search
 
+    def test_quote_budget_counts_apostrophes_escaped_inside_the_summary(self):
+        c = _mk_compressor()
+        c.available_tool_names = frozenset({"terminal"})
+        values = ", ".join(["'NY'", "'CA'", "'SF'"] * 200)
+        turns = [{"role": "user", "content": f"{name} = [{values}]"} for name in ("previous", "current")]
+
+        # The double quotes in the model's reply make repr escape every apostrophe in the pasted code.
+        summary = c._augment_summary_lean('Check the "region" field.', turns)
+        before, _, quotes = summary.partition("\n\n" + _LEAN_USER_MESSAGES_HEADING)
+        assert turns[-1]["content"] in quotes
+
+        def preflight(text):
+            return estimate_messages_tokens_rough([{"role": "user", "content": text}])
+
+        assert preflight(summary) - preflight(before) <= c._compute_summary_budget(turns)
+
+    def test_a_request_just_over_budget_keeps_more_than_half_its_text(self):
+        c = _mk_compressor()
+        c.available_tool_names = frozenset({"terminal"})
+        request = "甲" * 800 + "不要外发。" + "乙" * 1_200 + "只需检查。"
+        turns = [{"role": "user", "content": request}]
+
+        quotes = c._augment_summary_lean("", turns)
+
+        assert "不要外发。" in quotes and "只需检查。" in quotes
+        assert "chars omitted" in quotes
+        assert estimate_tokens_rough(repr(quotes)) <= c._compute_summary_budget(turns)
+
     def test_oversized_region_sampled_not_split_into_more_requests(self):
         c = _mk_compressor()
         turns = _big_region(n_rounds=120, tool_chars=6_000)  # ~720K chars raw
         with patch(
-            "agent.context_compressor.call_llm",
+            "agent.compaction.context_compressor.call_llm",
             return_value=_llm_response(SUMMARY_BODY),
         ) as mock_call:
             c._generate_summary(turns)
@@ -213,7 +241,7 @@ class TestSampledSummaryInput:
         c = _mk_compressor(tail_mode="legacy")
         turns = _big_region(n_rounds=120, tool_chars=6_000)
         with patch(
-            "agent.context_compressor.call_llm",
+            "agent.compaction.context_compressor.call_llm",
             return_value=_llm_response("## Historical Task Snapshot\nNone."),
         ) as mock_call:
             c._generate_summary(turns)

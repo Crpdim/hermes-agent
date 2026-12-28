@@ -17,6 +17,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from agent.compaction.attempt import _lean_recovery_stub
+from agent.compaction.quotes import _synthetic_user_row
 from agent.compaction.stubs import _extract_pruned_skill_names, _skill_pruned_marker
 from agent.compaction.skills import (
     _PRUNED_SKILLS_SECTION_HEADING,
@@ -27,7 +28,6 @@ from agent.compaction.skills import (
     _collect_protected_skill_names,
     _reinject_pruned_skill_markers,
     _skill_view_call_sites,
-    _synthetic_user_row,
     skill_view_names_by_call_id,
 )
 from agent.skill_commands import skills_loaded_by_scaffold
@@ -313,7 +313,7 @@ def test_a_marker_repeated_in_the_task_snapshot_survives_snapshot_grounding() ->
     """The summarizer marks a skill in Historical Task Snapshot and again in Completed Actions. Grounding replaces
     the snapshot section, so the surviving marker must be the one outside it (zero-mock: the real compressor's
     summary path with its one model call answering a fixed text)."""
-    from agent.context_compressor import ContextCompressor
+    from agent.compaction.context_compressor import ContextCompressor
     from session_rules.turns import HISTORICAL_TASK_HEADING
 
     skill = "git-workflow"

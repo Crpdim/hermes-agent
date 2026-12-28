@@ -3,39 +3,25 @@
 Owns every skill-related compaction decision: which ``skill_view`` loads a compacted slice loses
 (:func:`_collect_ghosted_skill_names`), restoring the ``[SKILL_PRUNED: …]`` markers a summarizer dropped
 (:func:`_reinject_pruned_skill_markers`), and which skill bodies Phase-1 must protect
-(:func:`_collect_protected_skill_names`). Also builds the deterministic lean-tail sections of the summary:
-verbatim user quotes, the session-history recovery footer, the session-log instructions and the anchor index.
+(:func:`_collect_protected_skill_names`). Also builds the session-history recovery footer, the
+session-log instructions and the anchor index.
 """
 
 from __future__ import annotations
 
-from bisect import bisect_right
-from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
-from os.path import commonprefix
+from collections.abc import Iterator
 from typing import Any
 
 from agent.compaction.anchors import build_anchor_index
 from agent.compaction.attempt import _redact_compaction_text, _tc_get, is_demoted_stub
-from agent.compaction.assembly import (
-    _ACTIVE_TASK_MAX_CHARS,
-    OLD_QUOTE_LABEL,
-    _typed_user_text,
-    is_before_summary,
-)
+from agent.compaction.assembly import _typed_user_text
 from agent.compaction.stubs import (
-    ELISION_MARKER_MAX_LEN,
     _dedupe_pruned_skill_markers,
     _extract_pruned_skill_names,
     _json_dict,
     _skill_pruned_marker,
     _skill_view_failed,
-    elide,
-    elide_middle,
 )
-from agent.compaction._scaffolding import HOOK_WAKE_PREFIX
-from agent.model_metadata import estimate_tokens_rough
-from session_rules import turns as _turns, voice_transcripts as _voice_transcripts
 from session_rules.turns import _content_text_for_contains
 
 Message = dict[str, Any]
@@ -63,21 +49,6 @@ def skill_view_names_by_call_id(messages: list[Message]) -> dict[str, str]:
 def _skill_view_call_sites(messages: list[Message]) -> list[tuple[int, str]]:
     """``(message_index, skill_name)`` for every ``skill_view`` tool call, in transcript order."""
     return [(i, skill) for i, _, skill in _skill_view_calls(messages)]
-
-
-def format_user_quotes(heading: str, collected: Sequence[str], opening_only: bool = False) -> str:
-    """The quoted user messages with the precedence rule that fits them."""
-    if not collected:
-        return ""
-    if opening_only:
-        note = "Only the opening user messages, shortened. Each still applies unless a later change is recorded above."
-    else:
-        note = ("Recent user messages from the compacted region, quoted verbatim where shown. These are the user's actual words "
-                "and override any paraphrase of them above")
-        if any(block.startswith(OLD_QUOTE_LABEL) for block in collected):
-            note += f", except that a quote under {OLD_QUOTE_LABEL} loses to any later change recorded above"
-        note += "."
-    return "\n\n" + heading + "\n" + "\n\n".join(collected) + f"\n({note})"
 
 
 def _collect_ghosted_skill_names(turns: list[Message]) -> list[str]:
@@ -125,140 +96,7 @@ LEAN_TAIL_CAP_TOKENS = 25_000
 # floor alone is 61% of a 16K window and 122% of an 8K one, so on a local 27B the "protected"
 # tail WAS the whole request and every compaction pass summarised six rows and reclaimed nothing.
 TAIL_MAX_CONTEXT_FRACTION = 0.20
-# Newest-first budget, straddler truncated; lives inside the single summary message.
-_LEAN_USER_MESSAGES_BUDGET_CHARS = 24_000
-_LEAN_USER_MESSAGES_BUDGET_TOKENS = 6_000
-_LEAN_USER_MESSAGE_MAX_CHARS = 4_000
-_LEAN_USER_MESSAGES_HEADING = "## User Messages (verbatim, newest first)"
 _LEAN_RECOVERY_HEADING = "## Context Recovery"
-_SYNTHETIC_USER_ROW_PREFIXES = (
-    "[System:", "[CONTEXT", "[PRIOR CONTEXT", "[IMPORTANT: Background", HOOK_WAKE_PREFIX,
-    "[Your active task list", "[Planning state preserved", "[ASYNC DELEGATION", "[OUT-OF-BAND", "Cronjob Response:",
-)
-
-
-def _synthetic_user_row(content: str) -> bool:
-    """True for scaffolding user rows that carry no real user words."""
-    if not isinstance(content, str) or not content.strip():
-        return True
-    if _turns.is_runtime_user_text(content):
-        return True
-    return _turns.strip_leading_timestamp_prefixes(content.lstrip()).lstrip().startswith(_SYNTHETIC_USER_ROW_PREFIXES)
-
-
-def _quote_block(label: str, text: str) -> str:
-    return label + "> " + text.replace("\n", "\n> ")
-
-
-@dataclass(frozen=True)
-class _LeanQuote:
-    label: str
-    clean: str
-    visible: int
-    typed: str
-    spoken: list[str]
-
-    def block(self) -> str:
-        return _quote_block(self.label, elide_middle(self.clean, self.visible, 0))
-
-
-def _fit_user_quotes(quotes: list[_LeanQuote], token_budget: int) -> str:
-    """Keep whole recent messages, then try a shorter excerpt of the first one that didn't fit."""
-    if not quotes:
-        return ""
-    blocks = [quote.block() for quote in quotes]
-
-    def render(count: int, excerpt: str = "") -> str:
-        selected = blocks[:count]
-        if excerpt:
-            selected.append(_quote_block(quotes[count].label, excerpt))
-        return _redact_compaction_text(format_user_quotes(_LEAN_USER_MESSAGES_HEADING, selected))
-
-    def cost(section: str) -> int:
-        # Preflight sees repr(content), including escaped newlines.
-        return estimate_tokens_rough(repr(section))
-
-    section = render(len(blocks))
-    if cost(section) <= token_budget:
-        return section
-    # Dropping one short message at a time would be quadratic.
-    count = bisect_right(range(1, len(blocks)), token_budget, key=lambda n: cost(render(n)))
-    quote = quotes[count]
-
-    text = quote.clean
-    if quote.spoken:
-        # Try suffixes of the selected lines so a short older instruction
-        # cannot displace a newer correction.
-        def with_speech(n: int) -> str:
-            body = _voice_transcripts.with_spoken_lines(quote.typed, quote.spoken[-n:])
-            return render(count, _redact_compaction_text(body.strip()))
-
-        keep = bisect_right(range(1, len(quote.spoken)), token_budget, key=lambda n: cost(with_speech(n)))
-        if keep:
-            return with_speech(keep)
-        text = _redact_compaction_text(quote.typed.strip())
-        section = render(count, text)
-        if cost(section) <= token_budget:
-            return section
-
-    # Keep a correction at the end only if both ends were in the original quote.
-    clipped = quote.visible < len(text)
-    size = min(quote.visible, len(text)) // 2
-    while size > ELISION_MARKER_MAX_LEN:
-        edge = size // 2
-        excerpt = elide_middle(text, size, 0) if clipped else elide_middle(text, edge, edge)
-        section = render(count, excerpt)
-        if cost(section) <= token_budget:
-            return section
-        size //= 2
-    return render(count) if count else ""
-
-
-def _build_verbatim_user_section(
-    turns: list[Message], *, opening_only: bool = False, token_budget: int = _LEAN_USER_MESSAGES_BUDGET_TOKENS,
-) -> str:
-    """Apply the existing character limits first. Lean summaries also bound the formatted quotes."""
-    budget, cap = (_ACTIVE_TASK_MAX_CHARS, _ACTIVE_TASK_MAX_CHARS // 2) if opening_only else (_LEAN_USER_MESSAGES_BUDGET_CHARS, _LEAN_USER_MESSAGE_MAX_CHARS)
-    opening: list[str] = []
-    quotes: list[_LeanQuote] = []
-    quoted: set[str] = set()
-    used = 0
-    for msg in reversed(turns):
-        if msg.get("role") != "user" or (opening_only and not is_before_summary(msg)):
-            continue
-        row = _turns._strip_context_summary_handoff_message(msg) if _turns._is_context_summary_message(msg) else msg
-        if row is None:
-            continue
-        verdict = _turns.user_row_provenance(row)
-        if verdict.is_synthetic:
-            continue
-        content = _typed_user_text(verdict.human_text)
-        if not verdict.explicit_user and _synthetic_user_row(content):
-            continue
-        remaining = budget - used
-        if remaining <= 0:
-            break
-        limit = min(cap, remaining)
-        spoken = _voice_transcripts.spoken_lines(row, content, quoted_lines=quoted, budget=limit)
-        raw = _voice_transcripts.with_spoken_lines(content, spoken).strip()
-        if len(raw) > remaining and remaining <= ELISION_MARKER_MAX_LEN:
-            break  # no room for marker + content: a marker-only quote would overshoot the budget
-        text = elide(raw, limit)
-        quoted.update(text.splitlines())  # Compare original lines before redaction.
-        label = f"{OLD_QUOTE_LABEL}\n" if is_before_summary(msg) else ""
-        if opening_only:
-            opening.append(_quote_block(label, text))
-        else:
-            clean = _redact_compaction_text(raw)
-            # Cutting first can split a multiline secret. Redacting first can pull
-            # later words inside the character cap. Keep only the common prefix.
-            visible = len(clean) if text == raw else len(commonprefix((clean, _redact_compaction_text(text))))
-            if visible:  # Still charge the original text, but never quote a marker on its own.
-                quotes.append(_LeanQuote(label, clean, visible, content, spoken))
-        used += len(text)
-    if opening_only:
-        return format_user_quotes(_LEAN_USER_MESSAGES_HEADING, opening, True)
-    return _fit_user_quotes(quotes, min(token_budget, _LEAN_USER_MESSAGES_BUDGET_TOKENS))
 
 
 def _build_recovery_footer(session_id: str, region_len: int) -> str:
