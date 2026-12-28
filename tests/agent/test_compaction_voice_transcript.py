@@ -72,6 +72,17 @@ def test_verbatim_block_quotes_spoken_lines_once_and_no_other_view_carries_them(
     assert block.count("User: budget") == 1  # the newest window's last line dedupes the older copy
     assert "Voice assistant:" not in block
 
+    # A shorter budget must not bring back older lines skipped by the original character cap.
+    speech = "User: newest\nUser: " + "检" * 3_890 + "\nUser: newest"
+    compressor = ContextCompressor(model="test/model", config_context_length=100_000, quiet_mode=True)
+    short = compressor._augment_summary_lean("", [row("ok", speech)])
+    assert short.count("User: newest") == 1 and "检" not in short
+
+    older = "User: " + "检" * 500 + " Publish it."
+    newer = "User: " + "阅" * 1_750 + " Keep it private."
+    short = compressor._augment_summary_lean("", [row("ok", older + "\n" + newer)])
+    assert newer in short and "Publish it." not in short
+
     # Model-only speech stays off display history, memory-provider handoffs and a redacted confirmation.
     from agent.memory_context import provider_visible_messages
     from agent.compaction.assembly import strip_stale_dangerous_confirmations

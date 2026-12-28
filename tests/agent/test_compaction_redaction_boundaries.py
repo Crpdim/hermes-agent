@@ -24,6 +24,7 @@ import pytest
 from agent.context_compressor import (
     ContextCompressor,
     SUMMARY_PREFIX,
+    _build_verbatim_user_section,
     _redact_compaction_text,
 )
 
@@ -112,20 +113,25 @@ def test_fallback_summary_redacts_secrets():
     _assert_clean(summary)
 
 
-def test_shortened_user_quotes_mask_config_values_before_adding_quote_prefixes():
+@pytest.mark.parametrize("fallback", [False, True])
+def test_quote_budget_keeps_the_character_boundary_and_masks_visible_config(fallback):
     c = _compressor()
     value = "not-a-real-" + "password-123456"
     config = (
-        "backend:\n  base_url: https://example.invalid/\n  allowlist:\n"
+        f"backend:\n  password: {value}\n  allowlist:\n"
         + "".join(f"    - source-{i:03}.example.invalid\n" for i in range(140))
-        + f"  password: {value}\nDo not publish."
+        + "\nOutside the quoted region."
     )
-    turns = [{"role": "user", "content": config}]
+    block = "-----BEGIN PRIVATE KEY-----\n" + ("fixture-line\n" * 1_000) + "-----END PRIVATE KEY-----"
+    turns = [{"role": "user", "content": config}, {"role": "user", "content": "Review this.\n" + block}]
     with patch("agent.context_compressor.call_llm", return_value=_response("Review the config.")):
-        summary = c._generate_summary(turns)
-    assert "> Do not publish." in summary
+        summary = c._build_static_fallback_summary(turns) if fallback else c._generate_summary(turns)
     assert ">   password:" in summary
     assert value not in summary
+    assert "Outside the quoted region." not in summary
+    assert "fixture-line" not in summary
+    # A block starting at the first character leaves no safe text to quote.
+    assert not _build_verbatim_user_section([{"role": "user", "content": block}])
 
 
 def test_summary_output_redacts_llm_echoed_secrets():

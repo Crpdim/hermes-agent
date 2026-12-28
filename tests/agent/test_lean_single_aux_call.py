@@ -146,26 +146,34 @@ class TestLeanSingleAuxiliaryCall:
         assert "session_search" in summary
 
     @pytest.mark.parametrize("fallback", [False, True])
-    @pytest.mark.parametrize("lines", [240, 2_000])
-    def test_lean_quotes_fit_after_rendering_and_keep_the_latest_correction(self, fallback, lines):
+    @pytest.mark.parametrize("lines, has_search, current", [
+        pytest.param(240, True, "Current task\n" + "续" * 20_000, id="long-restatement"),
+        pytest.param(1_100, False, "OK", id="repeated-ok"),
+    ])
+    def test_lean_quotes_fit_after_rendering_and_keep_the_latest_correction(self, fallback, lines, has_search, current):
         c = _mk_compressor()
+        c.available_tool_names = frozenset({"session_search"} if has_search else {"terminal"})
         turns = [{"role": "user", "content": f"step {i}\n" + "检查\n" * 240} for i in range(8)]
         turns.append({"role": "user", "content": "Final review\n" + "检查\n" * lines + "不要发布。"})
+        turns.append({"role": "user", "content": "OK"})
+        turns.append({"role": "user", "content": current})
+        c._restated_inflight_row = turns[-1]
         budget = c._compute_summary_budget(turns)
         with patch("agent.context_compressor.call_llm", return_value=_llm_response(SUMMARY_BODY)) as llm:
             summary = c._build_static_fallback_summary(turns) if fallback else c._generate_summary(turns)
         assert llm.call_count == (0 if fallback else 1)
         start = summary.index("\n\n" + _LEAN_USER_MESSAGES_HEADING)
-        end = summary.index("\n\n" + _LEAN_RECOVERY_HEADING, start)
-        quotes = summary[start:end]
+        quotes, _, footer = summary[start:].partition("\n\n" + _LEAN_RECOVERY_HEADING)
         assert estimate_tokens_rough(repr(quotes)) <= budget
-        assert "> Final review" in quotes and "> 不要发布。" in quotes
+        assert quotes.count("> OK") == 1
+        assert quotes.index("> OK") < quotes.index("> Final review") < quotes.index("> 不要发布。")
         assert "> step 0" not in quotes
-        if lines == 240:
-            assert "> step 7" in quotes
-        else:
+        if current == "OK":
             assert "chars omitted" in quotes
-        assert "session_search" in summary[end:]
+        else:
+            assert "> Current task" not in quotes
+            assert "> step 4" in quotes  # Falls out if the restated request is removed before budgeting.
+        assert ("session_search" in footer) == has_search
 
     def test_oversized_region_sampled_not_split_into_more_requests(self):
         c = _mk_compressor()
