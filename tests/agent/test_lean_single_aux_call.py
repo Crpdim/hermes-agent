@@ -173,6 +173,7 @@ class TestLeanSingleAuxiliaryCall:
         else:
             assert "> Current task" not in quotes
             assert "> step 4" in quotes  # Falls out if the restated request is removed before budgeting.
+        assert f"The {len(turns) - 1} compacted message(s)" in footer
         assert ("session_search" in footer) == has_search
 
     def test_quote_budget_counts_apostrophes_escaped_inside_the_summary(self):
@@ -183,6 +184,7 @@ class TestLeanSingleAuxiliaryCall:
 
         # The double quotes in the model's reply make repr escape every apostrophe in the pasted code.
         summary = c._augment_summary_lean('Check the "region" field.', turns)
+        summary, _, _ = summary.partition("\n\n" + _LEAN_RECOVERY_HEADING)
         before, _, quotes = summary.partition("\n\n" + _LEAN_USER_MESSAGES_HEADING)
         assert turns[-1]["content"] in quotes
 
@@ -197,7 +199,8 @@ class TestLeanSingleAuxiliaryCall:
         request = "甲" * 800 + "不要外发。" + "乙" * 1_200 + "只需检查。"
         turns = [{"role": "user", "content": request}]
 
-        quotes = c._augment_summary_lean("", turns)
+        summary = c._augment_summary_lean("", turns)
+        quotes, _, _ = summary.partition("\n\n" + _LEAN_RECOVERY_HEADING)
 
         assert "不要外发。" in quotes and "只需检查。" in quotes
         assert "chars omitted" in quotes
