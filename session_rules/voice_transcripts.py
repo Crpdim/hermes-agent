@@ -12,8 +12,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Optional
 
-from session_rules.spoken import VOICE_TRANSCRIPT_METADATA_KEY, spoken_lines, with_spoken_lines
+from session_rules.spoken import SPOKEN_HEAD, newest_fitting_lines, with_spoken_lines
 
+#: ``display_metadata`` key of a GPT-Live delegation's user row: the spoken exchange its voice note carried,
+#: recorded when the note is composed (agent/turn_context.py) so compaction never parses ``api_content``.
+VOICE_TRANSCRIPT_METADATA_KEY = "voice_live_transcript"
 #: A live-voice turn keeps the newest tail of the client's rolling spoken window, this many characters.
 VOICE_CONTEXT_LIMIT = 6000
 
@@ -68,4 +71,12 @@ def user_row_content(msg: Mapping[str, Any], text: Any = None, *, quoted_lines: 
     text = msg.get("content") if text is None else text
     if msg.get("role") != "user" or not isinstance(text, str):
         return text
-    return with_spoken_lines(text, spoken_lines(msg, text, quoted_lines=quoted_lines, budget=budget))
+    metadata = msg.get("display_metadata")
+    spoken = metadata.get(VOICE_TRANSCRIPT_METADATA_KEY) if isinstance(metadata, dict) else None
+    spoken = spoken.splitlines() if isinstance(spoken, str) else []
+    if quoted_lines is not None:
+        spoken = [line for line in spoken if line.startswith("User:") and line not in quoted_lines]
+    if budget is not None:
+        room = budget - len(text) - len(SPOKEN_HEAD) - 2  # "\n" before head, "\n]" after; 1 per line
+        spoken = newest_fitting_lines(spoken, room, lambda line: len(line) + 1)
+    return with_spoken_lines(text, spoken)

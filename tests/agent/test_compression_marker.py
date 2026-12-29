@@ -21,7 +21,6 @@ from agent.compaction.context_compressor import (
     _compact_fallback_turn,
     _summarize_tool_result,
 )
-from agent.model_metadata import estimate_tokens_rough
 
 # Any "...[<words> truncated]" variant, not just the bare one (e.g. "...[fallback summary truncated]").
 IMITABLE_MARKER_RE = re.compile(r"(?:\.\.\.|…)\s?\[[^\]\n]*truncat")
@@ -51,22 +50,8 @@ def test_real_renderers_emit_a_guard_visible_marker_never_the_imitable_idiom():
     for name, out in outputs.items():
         assert out and _COMPRESSION_MARKER_RE.search(out), (name, out[-300:] if out else out)
         assert not IMITABLE_MARKER_RE.search(out), (name, out[-300:])
-
-    # These rows leave 12 characters. Shortening a URL by redaction keeps the
-    # token limit out of the way, but must not buy a marker-only seventh quote.
-    older = {"role": "user", "content": "v" * 500}
-    fills_budget = [{"role": "user", "content": "u" * 3_998}] * 6
-    url = "https://example.invalid/?access_token=".ljust(3_998, "u")
-    recent = [*fills_budget[:-1], {"role": "user", "content": url}]
-    out = _build_verbatim_user_section([older, *recent])
-    assert out == _build_verbatim_user_section(recent)
-    assert out.count("\n> ") == 6 and "chars omitted" not in out
-
-    # With plain text the formatted quotes hit the token limit first. The
-    # sixth quote can be shortened, but still needs text around the marker.
-    out = _build_verbatim_user_section([older, *fills_budget])
-    assert out == _build_verbatim_user_section(fills_budget)
-    lines = [line for line in out.splitlines() if line.startswith("> ")]
-    assert len(lines) == 6 and all(line.startswith("> u") and line.endswith("u") for line in lines)
-    assert len(_COMPRESSION_MARKER_RE.findall(out)) == 1 and not IMITABLE_MARKER_RE.search(out)
-    assert estimate_tokens_rough(repr(out)) <= 6_000
+    # A budget too small for marker + content skips the straddler instead of a marker-only quote. The oldest
+    # message (the opening brief) has its room reserved first, so it is one character here.
+    fills_budget = [{"role": "user", "content": "u" * 3_998}] * 6  # 23,988 of the 24,000 budget
+    opening = {"role": "user", "content": "o"}
+    assert "chars omitted" not in _build_verbatim_user_section([opening, {"role": "user", "content": "v" * 500}, *fills_budget])

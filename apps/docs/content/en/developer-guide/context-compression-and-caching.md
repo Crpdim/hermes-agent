@@ -269,6 +269,22 @@ text, the focus topic or error messages.
   `aux_fallback_main` (the summary model failed and the main model wrote it),
   `deterministic_fallback` (static anchors summary; `items_dropped` counts the
   replaced messages), `provider` (Codex) or `none`.
+- `summary_output_chars` measures the augmented body from a successful
+  summary call or the prepared body adopted by the attempt. It uses Python
+  string length (Unicode code points, rather than bytes or tokens). The
+  measurement precedes handoff framing and any commit-time salvage trimming,
+  so the final persisted handoff or the summary the session carries can
+  differ in size.
+  - The field is `null` when the record retains the attempt's compressor
+    telemetry and no successful or adopted body was measured, as with a
+    deterministic fallback that reaches the transcript.
+  - The field is omitted from records that bypass the compressor or lack
+    telemetry owned by this attempt. It is also omitted when the attempt
+    did not commit and did not rewrite history, including refused, blocked,
+    aborted or rolled-back attempts that leave history unchanged. A split
+    failure after the rewrite can still report the measurement.
+  - A numeric `0` denotes a measured empty body. It differs from `null`
+    and from an omitted field.
 - `messages_before` / `messages_after` and `tokens_before` / `tokens_after` /
   `tokens_reclaimed` describe the transcript that crossed the commit boundary,
   including retained `/compress here N` tail rows and boundary anchors.
@@ -325,7 +341,7 @@ auxiliary:
 | `threshold_tokens` | `null` | int or `null` | Optional absolute cap on the trigger: when set, compaction fires at the lower of the ratio trigger and this count. `null` = ratio-only |
 | `model_thresholds` | `{}` | map | Per-model overrides of `threshold`. Keys are substring-matched against the model name (longest match wins); `"<provider>:<substring>"` keys apply only on that provider. The small-context floor still applies on top (see below) |
 | `target_ratio` | `0.20` | 0.10-0.80 | Controls tail protection token budget: `threshold_tokens × target_ratio` (legacy mode only — `lean` uses its own clamp) |
-| `tail_mode` | `lean` | `lean`, `legacy` | Tail retention policy. `legacy` keeps a `target_ratio`-sized verbatim tail (~100K+ tokens on big-window models). `lean` keeps a clamped tail of `2.5% × context window` (10K floor, 25K cap) and instead carries continuity in the summary: a detailed identifier-preserving session log (produced by the same single summary request — lean compaction makes exactly one auxiliary LLM call per attempt), a mechanically extracted anchor index (PR numbers, SHAs, paths, error strings — regex, never paraphrased), recent user messages quoted newest first (newly appended quotes get up to the summary target or 6,000 estimated tokens, whichever is smaller), and a recovery footer for the session. The footer gives the compacted message count and suggests `session_search` unless the tool is known to be unavailable. Oversized regions are evenly sampled into the summarizer input (with explicit elision markers) rather than triggering extra calls. Result on 500K-token real sessions: ~49K retained vs ~162K, with higher recall when paired with recovery (see `evals/compaction/results/`). Old tool results inside the lean tail are demoted to one-line stubs with the same recovery rule |
+| `tail_mode` | `lean` | `lean`, `legacy` | Tail retention policy. `legacy` keeps a `target_ratio`-sized verbatim tail (~100K+ tokens on big-window models). `lean` keeps a clamped tail of `2.5% × context window` (10K floor, 25K cap) and instead carries continuity in the summary: a detailed identifier-preserving session log (produced by the same single summary request — lean compaction makes exactly one auxiliary LLM call per attempt), a mechanically extracted anchor index (PR numbers, SHAs, paths, error strings — regex, never paraphrased), selected user quotes (the opening brief and recent messages), and a `session_search` recovery pointer so the agent can re-access anything summarized away. Oversized regions are evenly sampled into the summarizer input (with explicit elision markers) rather than triggering extra calls. Result on 500K-token real sessions: ~49K retained vs ~162K, with higher recall when paired with recovery (see `evals/compaction/results/`). Old tool results inside the lean tail are demoted to one-line stubs carrying a recovery pointer |
 | `protect_last_n` | `20` | ≥1 | Minimum number of recent messages always preserved |
 | `min_tail_user_messages` | `1` | ≥1 | Minimum number of REAL (actionable) user messages guaranteed to survive in the uncompressed tail. `1` = the existing single last-user anchor (behavior-preserving default). Raise to e.g. `3` to keep the last 3 real user turns verbatim even when bulky tool outputs fill the tail token budget. Blank platform echoes, compaction handoffs, and synthetic continuation rows never count toward N. The guarantee wins over the tail token budget — the tail may exceed the budget when the anchor pulls the cut back |
 | `protect_first_n` | `3` | (hardcoded) | System prompt + first exchange always preserved |
@@ -708,6 +724,42 @@ new progress is added, and obsolete information is removed.
 The `_previous_summary` field on the compressor instance stores the last summary
 text for this purpose. A deterministic fallback summary is stored there too, since
 it is the handoff the transcript now carries.
+
+In `lean` tail mode the summary's three code-built sections (the anchor index, the
+verbatim user messages and the Context Recovery note) stay with code. The previous
+summary reaches the summarizer without them, a copy the summarizer writes anyway is
+dropped, and every compaction rebuilds all three from the region it compacts plus
+two things carried from the previous summary:
+
+- **Anchors**, as entries (category, exact value, count). The counts seed the
+  ranking, so a frequent identifier is not evicted by one-offs when a category is
+  full. Carried values are never re-scanned as text. Each error has an
+  `error: <value>` line of its own, because an error message may contain the `, `
+  that separates the values of other categories. The 7,000-character budget is
+  spent per entry: first each category's top entry, then the rest. A large category
+  never removes itself or the categories after it.
+- **The oldest quote** (the opening brief). It renders under
+  `[SENT BEFORE AN EARLIER SUMMARY]`, so any later change the narrative records
+  wins over it. Other earlier asks are carried by the narrative, so the quotes stay
+  as large as the region's own.
+
+Hermes reserves space for the opening brief, skipping image-only messages.
+It selects up to 24,000 source characters, with up to 12,000 for the brief and
+4,000 for each other message. Line prefixes, escaping and messages in languages
+such as Chinese can make those characters quite expensive in the next request.
+
+Lean mode also limits the formatted quotes to the smaller of 6,000 estimated
+tokens and the window's summary allowance (normally 5% of the context window).
+For example, an 81,920-token window allows 4,096 estimated tokens for quotes.
+This covers the heading, quoted lines and precedence note. The model's narrative,
+anchor index and recovery note have their own space. The same limit applies
+when Hermes falls back to a summary built without the model.
+
+If space is tight, Hermes keeps the brief and the latest request first and
+marks omitted text. It keeps complete lines from spoken instructions. A later
+correction in the narrative takes precedence even when its quote was dropped.
+The update prompt asks the summarizer to condense older detail toward the same
+target a fresh summary has. The model-written body remains capped at twice that target.
 
 ### Rapid-refill pause
 

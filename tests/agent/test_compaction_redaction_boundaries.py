@@ -139,8 +139,9 @@ def test_quote_budget_keeps_the_character_boundary_and_masks_visible_config(fall
         + "".join(f"    - source-{i:03}.example.invalid\n" for i in range(140))
         + "\nOutside the quoted region."
     )
-    block = "-----BEGIN PRIVATE KEY-----\n" + ("fixture-line\n" * 1_000) + "-----END PRIVATE KEY-----"
-    turns = [{"role": "user", "content": config}, {"role": "user", "content": "Review this.\n" + block}]
+    block = "-----BEGIN PRIVATE KEY-----\n" + ("fixture-line\n" * 2_000) + "-----END PRIVATE KEY-----"
+    turns = [{"role": "user", "content": "Initial request."}, {"role": "user", "content": config},
+             {"role": "user", "content": "Review this.\n" + block}]
     with patch("agent.compaction.context_compressor.call_llm", return_value=_response("Review the config.")):
         summary = c._build_static_fallback_summary(turns) if fallback else c._generate_summary(turns)
     assert ">   password:" in summary

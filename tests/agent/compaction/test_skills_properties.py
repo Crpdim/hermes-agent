@@ -17,7 +17,6 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from agent.compaction.attempt import _lean_recovery_stub
-from agent.compaction.quotes import _synthetic_user_row
 from agent.compaction.stubs import _extract_pruned_skill_names, _skill_pruned_marker
 from agent.compaction.skills import (
     _PRUNED_SKILLS_SECTION_HEADING,
@@ -28,6 +27,7 @@ from agent.compaction.skills import (
     _collect_protected_skill_names,
     _reinject_pruned_skill_markers,
     _skill_view_call_sites,
+    _synthetic_user_row,
     skill_view_names_by_call_id,
 )
 from agent.skill_commands import skills_loaded_by_scaffold

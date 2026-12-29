@@ -3,26 +3,49 @@
 Owns every skill-related compaction decision: which ``skill_view`` loads a compacted slice loses
 (:func:`_collect_ghosted_skill_names`), restoring the ``[SKILL_PRUNED: …]`` markers a summarizer dropped
 (:func:`_reinject_pruned_skill_markers`), and which skill bodies Phase-1 must protect
-(:func:`_collect_protected_skill_names`). Also builds the session-history recovery footer, the
-session-log instructions and the anchor index.
+(:func:`_collect_protected_skill_names`). Also builds the deterministic lean-tail sections of the summary:
+verbatim user quotes, the session-history recovery footer, the session-log instructions and the anchor index.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from typing import Any
 
-from agent.compaction.anchors import build_anchor_index, gate_anchor_trailer
+from agent.compaction.anchors import (
+    _LEAN_ANCHOR_HEADING,
+    AnchorEntry,
+    anchor_index_entries,
+    build_anchor_index,
+    gate_anchor_trailer,
+)
 from agent.compaction.attempt import _redact_compaction_text, _tc_get, is_demoted_stub
-from agent.compaction.assembly import _typed_user_text
+from agent.compaction.assembly import (
+    _ACTIVE_TASK_MAX_CHARS,
+    OLD_QUOTE_LABEL,
+    _typed_user_text,
+    is_before_summary,
+)
+from agent.compaction.quotes import (
+    CarriedQuote,
+    _LEAN_USER_MESSAGES_HEADING,
+    _parse_quotes,
+    bounded_quote,
+    format_user_quotes,
+)
 from agent.compaction.stubs import (
+    ELISION_MARKER_MAX_LEN,
     _dedupe_pruned_skill_markers,
     _extract_pruned_skill_names,
     _json_dict,
     _skill_pruned_marker,
     _skill_view_failed,
+    elide,
 )
+from agent.compaction._scaffolding import HOOK_WAKE_PREFIX
+from session_rules import turns as _turns, voice_transcripts as _voice_transcripts
 from session_rules.turns import _content_text_for_contains
 
 Message = dict[str, Any]
@@ -97,7 +120,161 @@ LEAN_TAIL_CAP_TOKENS = 25_000
 # floor alone is 61% of a 16K window and 122% of an 8K one, so on a local 27B the "protected"
 # tail WAS the whole request and every compaction pass summarised six rows and reclaimed nothing.
 TAIL_MAX_CONTEXT_FRACTION = 0.20
+# Newest-first budget, straddler truncated; lives inside the single summary message.
+_LEAN_USER_MESSAGES_BUDGET_CHARS = 24_000
+_LEAN_USER_MESSAGE_MAX_CHARS = 4_000
+# The oldest quoted message (the task brief, once carried) is exempt from the per-message cap up to half the budget.
+_LEAN_OPENING_MESSAGE_MAX_CHARS = _LEAN_USER_MESSAGES_BUDGET_CHARS // 2
 _LEAN_RECOVERY_HEADING = "## Context Recovery"
+# The sections code builds and owns; a summarizer's copy of one is never committed.
+CODE_BUILT_HEADINGS = (_LEAN_ANCHOR_HEADING, _LEAN_USER_MESSAGES_HEADING, _LEAN_RECOVERY_HEADING)
+_SYNTHETIC_USER_ROW_PREFIXES = (
+    "[System:", "[CONTEXT", "[PRIOR CONTEXT", "[IMPORTANT: Background", HOOK_WAKE_PREFIX,
+    "[Your active task list", "[Planning state preserved", "[ASYNC DELEGATION", "[OUT-OF-BAND", "Cronjob Response:",
+)
+
+
+def _synthetic_user_row(content: str) -> bool:
+    """True for scaffolding user rows that carry no real user words."""
+    if not isinstance(content, str) or not content.strip():
+        return True
+    if _turns.is_runtime_user_text(content):
+        return True
+    return _turns.strip_leading_timestamp_prefixes(content.lstrip()).lstrip().startswith(_SYNTHETIC_USER_ROW_PREFIXES)
+
+
+@dataclass(frozen=True, slots=True)
+class _Quotable:
+    """One user message the section may quote: a compacted row, or a quote carried from the previous summary."""
+
+    content: str
+    old: bool
+    row: Message | None = None
+
+
+def _region_quotable(msg: Message) -> _Quotable | None:
+    """*msg* as a quotable user message, or ``None`` for scaffolding, synthetic and summary-only rows."""
+    if msg.get("role") != "user":
+        return None
+    row = _turns._strip_context_summary_handoff_message(msg) if _turns._is_context_summary_message(msg) else msg
+    if row is None:
+        return None
+    verdict = _turns.user_row_provenance(row)
+    if verdict.is_synthetic:
+        return None
+    content = _typed_user_text(verdict.human_text)
+    if not verdict.explicit_user and _synthetic_user_row(content):
+        return None
+    if not _voice_transcripts.user_row_content(row, content).strip():
+        return None  # nothing to quote (an image-only row): it must not take the opening brief's reserved room
+    return _Quotable(content, is_before_summary(msg), row)
+
+
+def _build_verbatim_user_section(
+    turns: list[Message], *, opening_only: bool = False, carried: Sequence[CarriedQuote] = (),
+) -> str:
+    """Compacted region's REAL user messages verbatim, newest-first under a char budget (straddler truncated); "" if none.
+
+    ``carried`` (newest first) are the previous summary's quotes: older than the region's rows, newer than the rows
+    marked older than that summary. They predate the previous summary, so they render under ``OLD_QUOTE_LABEL`` and
+    lose to any later change its narrative records. The oldest message quoted, the session's opening brief once
+    carried, has its room reserved first and a larger per-message cap, so the budget never drops the task's own
+    constraints (#169875).
+    ``opening_only``: just a short quote of the ones older than the previous summary."""
+    if opening_only:
+        budget, cap = _ACTIVE_TASK_MAX_CHARS, _ACTIVE_TASK_MAX_CHARS // 2
+        quotable = [q for q in map(_region_quotable, reversed(turns)) if q is not None and q.old]
+    else:
+        budget, cap = _LEAN_USER_MESSAGES_BUDGET_CHARS, _LEAN_USER_MESSAGE_MAX_CHARS
+        region = [q for q in map(_region_quotable, reversed(turns)) if q is not None]
+        quotable = [q for q in region if not q.old] + [_Quotable(c.text, True) for c in carried] + [q for q in region if q.old]
+    opening = quotable.pop() if quotable and not opening_only else None
+    reserved = min(_LEAN_OPENING_MESSAGE_MAX_CHARS, len(opening.content)) if opening else 0
+    collected: list[str] = []
+    quoted: set[str] = set()
+    used = 0
+
+    def quote(item: _Quotable, limit: int, room: int) -> bool:
+        nonlocal used
+        text = item.content if item.row is None else _voice_transcripts.user_row_content(
+            item.row, item.content, quoted_lines=quoted, budget=min(limit, room)).strip()
+        if len(text) > room and room <= ELISION_MARKER_MAX_LEN:
+            return False  # no room for marker + content: a marker-only quote would overshoot the budget
+        clipped = elide(text, min(limit, room))
+        quoted.update(clipped.splitlines())  # compare original lines before redaction
+        used += len(clipped)
+        if not opening_only:
+            clipped = bounded_quote(text, clipped, min(limit, room), carried=item.row is None)
+        if clipped:
+            collected.append((f"{OLD_QUOTE_LABEL}\n" if item.old else "") + "> " + clipped.replace("\n", "\n> "))
+        return True
+
+    for item in quotable:
+        room = budget - reserved - used
+        if room <= 0 or not quote(item, cap, room):
+            break
+    if opening is not None:
+        quote(opening, _LEAN_OPENING_MESSAGE_MAX_CHARS, budget - used)
+    return format_user_quotes(_LEAN_USER_MESSAGES_HEADING, collected, opening_only)
+
+
+# ---- The code-built sections inside a summary text -------------------------------------------------------
+# A lean summary is the summarizer's narrative followed by the sections code builds. They belong to code: the
+# previous summary reaches the summarizer without them, a copy the summarizer writes anyway is dropped, and every
+# compaction rebuilds all three, carrying the previous summary's anchors and opening brief by code under the same
+# budgets. Handed back to the summarizer ("PRESERVE all"), they returned as model text, the "append only when the
+# heading is missing" guard kept that copy instead of the region's own, and the copy grew every compaction.
+
+@dataclass(frozen=True, slots=True)
+class CarriedSections:
+    """What a summary's code-built sections carry into the next rebuild."""
+
+    quotes: tuple[CarriedQuote, ...] = ()  # newest first, as rendered
+    anchors: tuple[AnchorEntry, ...] = ()  # rank order, counts included
+
+
+def _code_built_section_spans(text: str) -> list[tuple[int, int, str]]:
+    """``(start, end, heading)`` of every code-built section in *text*: a line that is exactly one of
+    :data:`CODE_BUILT_HEADINGS` (a quoted ``> ## ...`` line is quote content) up to the next ``## `` line. Lines
+    split on ``\\n`` only, where the quote renderer adds its ``> ``: a lone CR or U+2028 inside a quote stays in it."""
+    spans: list[tuple[int, int, str]] = []
+    offset, open_span = 0, None
+    for line in text.split("\n"):
+        if line.startswith("## "):
+            if open_span is not None:
+                spans.append((open_span[0], offset, open_span[1]))
+            open_span = (offset, line.rstrip()) if line.rstrip() in CODE_BUILT_HEADINGS else None
+        offset += len(line) + 1
+    if open_span is not None:
+        spans.append((open_span[0], len(text), open_span[1]))
+    return spans
+
+
+def without_code_built_sections(text: str) -> str:
+    """*text* without any code-built section, wherever it sits; narrative after a copied section stays."""
+    spans = _code_built_section_spans(text)
+    if not spans:
+        return text
+    kept, cursor = [], 0
+    for start, end, _ in spans:
+        kept.append(text[cursor:start])
+        cursor = end
+    return ("".join(kept) + text[cursor:]).rstrip()
+
+
+def carried_sections(summary: str) -> CarriedSections:
+    """The quotes and anchor entries *summary*'s code-built sections hold (every copy, each once)."""
+    quotes: dict[str, CarriedQuote] = {}
+    anchors: dict[tuple[str, str], AnchorEntry] = {}
+    for start, end, heading in _code_built_section_spans(summary or ""):
+        section = summary[start:end]
+        if heading == _LEAN_USER_MESSAGES_HEADING:
+            for carried in _parse_quotes(section):
+                quotes.setdefault(carried.text, carried)
+        elif heading == _LEAN_ANCHOR_HEADING:
+            for entry in anchor_index_entries(section):
+                anchors.setdefault((entry.label, entry.value), entry)
+    return CarriedSections(tuple(quotes.values()), tuple(anchors.values()))
 
 
 def _build_recovery_footer(session_id: str, region_len: int, *, searchable: bool = True) -> str:
@@ -170,12 +347,13 @@ HARD RULES for this section:
 Spend up to ~{{log_budget}} tokens of the total here — this section is the detailed record; the sections above stay concise.]"""
 
 
-def _build_anchor_index(turns: list[Message], *, searchable: bool = True) -> str:
+def _build_anchor_index(turns: list[Message], *, searchable: bool = True, carried: Sequence[AnchorEntry] = ()) -> str:
     """Regex-harvest exact identifiers from the compacted region (LLM-free); per-category caps, most-frequent first.
+    ``carried`` are the previous summary's entries: their counts seed the ranking, never re-scanned as text.
     ``searchable`` says whether the index may name ``session_search`` (the session can call it)."""
     contents = (_typed_user_text(m["content"]) if m.get("role") == "user" and isinstance(m.get("content"), str) else m.get("content") for m in turns)
     text = "\n".join(c for c in contents if isinstance(c, str) and c)
-    return build_anchor_index(text, searchable=searchable)
+    return build_anchor_index(text, searchable=searchable, carried=carried)
 
 
 # Message-count window (distinct from the token-based tail boundary) in which a

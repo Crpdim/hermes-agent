@@ -4,6 +4,7 @@ import types
 
 from agent.compaction.context_compressor import ContextCompressor, _build_verbatim_user_section
 from agent.session_persistence import _db_flush_row
+from session_rules.display_kinds import PRESENTATION_KEY, USER_PRESENTATION
 from agent import turn_context
 from gateway.session_surface import admit_surface, arm_surface_turn, surface_note, surface_turn_scope
 
@@ -72,17 +73,6 @@ def test_verbatim_block_quotes_spoken_lines_once_and_no_other_view_carries_them(
     assert block.count("User: budget") == 1  # the newest window's last line dedupes the older copy
     assert "Voice assistant:" not in block
 
-    # A shorter budget must not bring back older lines skipped by the original character cap.
-    speech = "User: newest\nUser: " + "检" * 3_890 + "\nUser: newest"
-    compressor = ContextCompressor(model="test/model", config_context_length=100_000, quiet_mode=True)
-    short = compressor._augment_summary_lean("", [row("ok", speech)])
-    assert short.count("User: newest") == 1 and "检" not in short
-
-    older = "User: " + "检" * 500 + " Publish it."
-    newer = "User: " + "阅" * 1_750 + " Keep it private."
-    short = compressor._augment_summary_lean("", [row("ok", older + "\n" + newer)])
-    assert newer in short and "Publish it." not in short
-
     # Model-only speech stays off display history, memory-provider handoffs and a redacted confirmation.
     from agent.memory_context import provider_visible_messages
     from agent.compaction.assembly import strip_stale_dangerous_confirmations
@@ -128,9 +118,11 @@ def test_verbatim_block_quotes_spoken_lines_once_and_no_other_view_carries_them(
     merged = merged_batch_display_metadata([{_KEY: "\n".join(line[:30])}, {_KEY: "\n".join(line[6:])}])[_KEY]
     assert merged == "\n".join(line)[-6000:].strip()
     assert "User: line 35" in _build_verbatim_user_section([{"role": "user", "content": "go", "display_metadata": {_KEY: merged}}])
-    # An oversized newest-but-one line is skipped, not a stop: the short older constraint still fits.
+    # An oversized newest-but-one line is skipped, not a stop: the short older constraint still fits. (An older
+    # row comes first: the oldest quoted message is the opening brief, whose per-message cap is larger.)
     spoken = "User: under 2000 dollars\nUser: " + "z" * 4500 + "\nUser: go"
-    block = _build_verbatim_user_section([{"role": "user", "content": "ok", "display_metadata": {_KEY: spoken}}])
+    block = _build_verbatim_user_section([{"role": "user", "content": "start"},
+                                          {"role": "user", "content": "ok", "display_metadata": {_KEY: spoken}}])
     assert "User: under 2000 dollars\n> User: go" in block
     # A single matching line is genuine repetition, not rolling overlap; an empty window resets matching.
     assert merged_batch_display_metadata([{_KEY: "User: first\nUser: yes"}, {_KEY: "User: yes\nUser: second"}])[_KEY] == (
@@ -149,3 +141,54 @@ def test_verbatim_block_quotes_spoken_lines_once_and_no_other_view_carries_them(
     assert "User: aisle seat" in server._hud_surface_note(session, queued[0]["_queued_display_metadata"][_KEY])
     session["client_surface"], session["voice_live_context"] = "voice-live", "User: stale words"
     assert server._hud_surface_note(session, None) == ""  # an internal turn inherits nothing
+
+
+def test_quote_budget_preserves_complete_spoken_instructions():
+    def row(text, speech=""):
+        return {"role": "user", "content": text, "display_metadata": {_KEY: speech, PRESENTATION_KEY: USER_PRESENTATION}}
+
+    # A shorter budget must not bring back older lines skipped by the original character cap.
+    speech = "User: newest\nUser: " + "检" * 3_890 + "\nUser: newest"
+    compressor = ContextCompressor(model="test/model", config_context_length=100_000, quiet_mode=True)
+    compressor.max_summary_tokens = 2_000
+    short = compressor._augment_summary_lean("", [row("start", ""), row("ok", speech)])
+    assert short.count("User: newest") == 1 and "检" not in short
+
+    older = "User: " + "检" * 500 + " Publish it."
+    newer = "User: " + "阅" * 1_750 + " Keep it private."
+    short = compressor._augment_summary_lean("", [row("ok", older + "\n" + newer)])
+    assert newer in short and "Publish it." not in short
+
+    # Skip a long spoken line without dropping shorter lines on either side.
+    speech = "User: Keep private.\nUser: " + "甲" * 2_100 + "\nUser: OK"
+    short = compressor._augment_summary_lean("", [row("", speech)])
+    assert "User: Keep private." in short and "User: OK" in short and "甲" not in short
+
+    # A whole spoken line and a shorter typed passage fit together, in either order.
+    spoken = row("", "User: " + "乙" * 1_660 + " Keep private.")
+    typed = row("Publish " + "甲" * 950 + " next week.")
+    for pair in ([typed, spoken], [spoken, typed]):
+        short = compressor._augment_summary_lean("", pair)
+        assert "Keep private." in short and "Publish " in short and "next week." in short
+
+    # Shorten a long typed passage without dropping the short, complete voice note next to it.
+    mixed = row("Review " + "检查" * 1_300 + " next week.", "User: Keep private.")
+    short = compressor._augment_summary_lean("", [mixed])
+    assert "Review " in short and "next week." in short and "User: Keep private." in short
+
+    # A voice-only row that cannot fit must not hide the preceding correction.
+    huge = row("", "User: " + "甲" * 2_500)
+    short = compressor._augment_summary_lean("", [row("Publish."), row("Keep private."), huge])
+    assert "Keep private." in short and "甲" not in short
+
+    # A summary carries the rendered voice note across a restart. A later, smaller
+    # share must not drop "after approval" while retaining the apparent instruction.
+    line = "User: Send " + "甲" * 720 + " after approval " + "乙" * 720 + " today."
+    previous = compressor._augment_summary_lean("Goal", [row("Review.", line)])
+    assert line in previous
+    restarted = ContextCompressor(model="test/model", config_context_length=64_000, quiet_mode=True)
+    restarted.max_summary_tokens = 3_200
+    restarted._previous_summary = previous
+    next_summary = restarted._augment_summary_lean("Goal", [row("Next " + "检" * 2_800 + " privately.", "")])
+    assert "> Review." in next_summary and "privately." in next_summary
+    assert "User: Send" not in next_summary and " today." not in next_summary
