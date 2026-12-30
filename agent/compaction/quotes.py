@@ -6,17 +6,17 @@ import re
 from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
-from os.path import commonprefix
 
 from agent.compaction.assembly import OLD_QUOTE_LABEL
 from agent.compaction.attempt import _redact_compaction_text
 from agent.compaction.stubs import (
-    ELISION_MARKER_MAX_LEN, _COMPRESSION_MARKER_RE, _elision_marker, elide_middle,
+    ELISION_MARKER_MAX_LEN, _COMPRESSION_MARKER_RE, _elision_marker, elide, elide_middle,
 )
 from agent.model_metadata import estimate_tokens_rough
 from session_rules.spoken import newest_fitting_lines, split_spoken_lines, with_spoken_lines
 
 _LEAN_USER_MESSAGES_HEADING = "## User Messages (verbatim, newest first)"
+_LEAN_USER_MESSAGE_MAX_CHARS = 4_000
 _QUOTE_TOKEN_LIMIT = 6_000
 
 
@@ -88,22 +88,18 @@ def _resize_excerpt(text: str, size: int) -> str:
     return left[:head] + _elision_marker(total - size, total) + right[len(right) - tail:]
 
 
-def bounded_quote(text: str, clipped: str, limit: int, *, carried: bool) -> str:
-    """Redact before cutting. Redaction must never pull more source text past the character boundary."""
-    clean = _redact_compaction_text(text)
-    if clipped == text:
-        return clean
-    if carried:
-        # A previous opening can move under the ordinary character cap.
-        typed, spoken = split_spoken_lines(clean)
-        if spoken and len(typed) <= limit:
-            room = limit - len(with_spoken_lines(typed, [""]).strip()) + 1
-            lines = newest_fitting_lines(spoken, room, lambda line: len(line) + 1)
-            return with_spoken_lines(typed, lines).strip()
-        if _COMPRESSION_MARKER_RE.search(typed):
-            return _resize_excerpt(typed, limit - ELISION_MARKER_MAX_LEN)
-    visible = len(commonprefix((clean, _redact_compaction_text(clipped))))
-    return elide_middle(clean, visible, 0) if visible else ""
+def clip_carried_quote(text: str, limit: int) -> str:
+    """A previous opening may now have only an ordinary message's character allowance."""
+    if len(text) <= limit:
+        return text
+    typed, spoken = split_spoken_lines(text)
+    if spoken and len(typed) <= limit:
+        room = limit - len(with_spoken_lines(typed, [""]).strip()) + 1
+        lines = newest_fitting_lines(spoken, room, lambda line: len(line) + 1)
+        return with_spoken_lines(typed, lines).strip()
+    if _COMPRESSION_MARKER_RE.search(typed):
+        return _resize_excerpt(typed, limit - ELISION_MARKER_MAX_LEN)
+    return elide(typed, limit)
 
 
 def _cost(section: str) -> int:
@@ -120,38 +116,64 @@ def _block(quote: CarriedQuote, text: str) -> str:
     return label + "> " + text.replace("\n", "\n> ")
 
 
+def _excerpt_sizes(text: str, lines: Sequence[str] = ()) -> range:
+    """Allow a marker longer than the omitted CJK text when it still saves tokens."""
+    # Stay inside the normal character cap. A longer opening already has its own allowance.
+    room = max(len(text), _LEAN_USER_MESSAGE_MAX_CHARS - len(with_spoken_lines("", lines)))
+    return range(2, min(len(text) - 1, room - ELISION_MARKER_MAX_LEN) + 1)
+
+
+def _minimum_block(quote: CarriedQuote, *, include_speech: bool = True) -> str:
+    text, spoken = split_spoken_lines(quote.text)
+    latest = spoken[-1:] if include_speech else []
+
+    def block(body: str) -> str:
+        return _block(quote, with_spoken_lines(body, latest).strip())
+
+    sizes = _excerpt_sizes(text, latest)
+    if sizes and (short := _resize_excerpt(text, sizes.start)):
+        return min(block(text), block(short), key=lambda b: _cost(_render([b])))
+    return block(text)
+
+
 def _fit_one(quote: CarriedQuote, before: list[str], after: list[str], budget: int) -> list[str]:
     """Fit the boundary quote, preserving whole spoken lines or both ends of typed instructions."""
     def parts(text: str) -> list[str]:
         return before + ([_block(quote, text)] if text else []) + after
 
     text, spoken = split_spoken_lines(quote.text)
+
+    def shortened(lines: list[str]) -> list[str] | None:
+        def excerpt(size: int) -> list[str]:
+            short = _resize_excerpt(text, size)
+            return parts(with_spoken_lines(short, lines).strip()) if short else []
+
+        sizes = _excerpt_sizes(text, lines)
+        count = bisect_right(sizes, budget, key=lambda n: _cost(_render(excerpt(n))))
+        if not count:
+            return None
+        return excerpt(sizes[count - 1]) or None
+
     if spoken:
-        # Each extra line adds the escaped newline and "> " prefix. Round each line up,
-        # then check the assembled quote with the actual surrounding blocks.
+        # Round each line up, then check the assembled quote with its surrounding blocks.
         empty = with_spoken_lines(text, [""]).strip()
         room = budget - _cost(_render(parts(empty)))
         lines = newest_fitting_lines(spoken, room, lambda line: _cost(line + " "))
-        if not lines or lines[-1] != spoken[-1]:
-            # Rounding the line separately can overcharge the first line by a token.
-            last = parts(with_spoken_lines(text, spoken[-1:]).strip())
-            if _cost(_render(last)) <= budget:
-                return last
         candidate = parts(with_spoken_lines(text, lines).strip())
-        if _cost(_render(candidate)) <= budget:
+        fits = _cost(_render(candidate)) <= budget
+        latest = spoken[-1:]
+        if fits and lines[-1:] == latest:
             return candidate
-
-    # The typed request itself is too long. Try keeping its last spoken instruction alongside the excerpt.
-    def excerpt(size: int, lines: list[str]) -> list[str]:
-        return parts(with_spoken_lines(_resize_excerpt(text, size), lines).strip())
-
-    marker_width = len(_elision_marker(len(text), len(text)))
-    sizes = range(2, len(text) - marker_width + 1)
-    for lines in (spoken[-1:], []) if spoken else ([],):
-        count = bisect_right(sizes, budget, key=lambda n: _cost(_render(excerpt(n, lines))))
-        if count:
-            return excerpt(sizes[count - 1], lines)
-    return before + after
+        # A shorter, older line can contradict the latest instruction. Try the latter
+        # on its own and then with less typed text before falling back to the older lines.
+        last = parts(with_spoken_lines(text, latest).strip())
+        if _cost(_render(last)) <= budget:
+            return last
+        if mixed := shortened(latest):
+            return mixed
+        if fits:
+            return candidate
+    return shortened([]) or before + after
 
 
 def _fit_recent(quotes: list[CarriedQuote], opening: list[str], budget: int) -> list[str]:
@@ -168,6 +190,28 @@ def _fit_recent(quotes: list[CarriedQuote], opening: list[str], budget: int) -> 
         if len(fitted) > count + len(opening) or split_spoken_lines(quotes[i].text)[0]:
             return fitted
     return recent + opening
+
+
+def _with_opening(brief: CarriedQuote, recent: list[str], budget: int) -> list[str]:
+    whole = [*recent, _block(brief, brief.text)]
+    if _cost(_render(whole)) <= budget:
+        return whole
+    return _fit_one(brief, recent, [], budget)
+
+
+def _reserve_opening(brief: CarriedQuote, latest: CarriedQuote, budget: int) -> list[str]:
+    # Reserve the last spoken correction in either message before dividing the remaining room.
+    # A line that cannot fit even with minimal typed excerpts must not consume that room.
+    last = _minimum_block(latest)
+    if _cost(_render([last])) > budget:
+        last = _minimum_block(latest, include_speech=False)
+    fixed = _cost(_render([last, _minimum_block(brief)]))
+    if fixed > budget:
+        fixed = _cost(_render([last, _minimum_block(brief, include_speech=False)]))
+
+    # Give the brief a third of the free space. Discard the placeholder for the latest request.
+    limit = min(budget, fixed + max(0, budget - fixed) // 3)
+    return _with_opening(brief, [last], limit)[1:]
 
 
 def fit_user_quotes(section: str, window_limit: int) -> str:
@@ -187,26 +231,8 @@ def fit_user_quotes(section: str, window_limit: int) -> str:
     if _cost(_render([_block(latest, latest.text), *opening])) <= budget:
         return _render(_fit_recent(quotes[:-1], opening, budget))
 
-    # Let recent corrections use two thirds of the space after the common heading and note.
-    overhead = _cost(_render([_block(brief, "")]))
-    share = overhead + max(0, budget - overhead) // 3
-    opening = _fit_recent([brief], [], min(share, budget))
-    typed, spoken = split_spoken_lines(latest.text)
-    if spoken:
-        # Never cut the newest spoken instruction in half to make room for an older request.
-        last = _block(latest, with_spoken_lines(typed, spoken[-1:]).strip())
-        if _cost(_render([last])) <= budget < _cost(_render([last, *opening])):
-            opening = _fit_one(brief, [last], [], budget)[1:]
-    elif not opening:
-        # A spoken-only brief cannot be excerpted. Keep it whole if the latest ask still fits in part.
-        full = [_block(brief, brief.text)]
-        if _cost(_render(full)) <= budget and len(_fit_one(latest, [], full, budget)) == 2:
-            opening = full
-
+    opening = _reserve_opening(brief, latest, budget)
     selected = _fit_recent(quotes[:-1], opening, budget)
     recent = selected[:len(selected) - len(opening)]
     # Return unused space to the brief only after fitting the other recent turns.
-    whole = [*recent, _block(brief, brief.text)]
-    if _cost(_render(whole)) <= budget:
-        return _render(whole)
-    return _render(_fit_one(brief, recent, [], budget))
+    return _render(_with_opening(brief, recent, budget))

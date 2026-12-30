@@ -31,8 +31,9 @@ from agent.compaction.assembly import (
 from agent.compaction.quotes import (
     CarriedQuote,
     _LEAN_USER_MESSAGES_HEADING,
+    _LEAN_USER_MESSAGE_MAX_CHARS,
     _parse_quotes,
-    bounded_quote,
+    clip_carried_quote,
     format_user_quotes,
 )
 from agent.compaction.stubs import (
@@ -122,7 +123,6 @@ LEAN_TAIL_CAP_TOKENS = 25_000
 TAIL_MAX_CONTEXT_FRACTION = 0.20
 # Newest-first budget, straddler truncated; lives inside the single summary message.
 _LEAN_USER_MESSAGES_BUDGET_CHARS = 24_000
-_LEAN_USER_MESSAGE_MAX_CHARS = 4_000
 # The oldest quoted message (the task brief, once carried) is exempt from the per-message cap up to half the budget.
 _LEAN_OPENING_MESSAGE_MAX_CHARS = _LEAN_USER_MESSAGES_BUDGET_CHARS // 2
 _LEAN_RECOVERY_HEADING = "## Context Recovery"
@@ -162,7 +162,7 @@ def _region_quotable(msg: Message) -> _Quotable | None:
     verdict = _turns.user_row_provenance(row)
     if verdict.is_synthetic:
         return None
-    content = _typed_user_text(verdict.human_text)
+    content = _redact_compaction_text(_typed_user_text(verdict.human_text))
     if not verdict.explicit_user and _synthetic_user_row(content):
         return None
     if not _voice_transcripts.user_row_content(row, content).strip():
@@ -180,6 +180,7 @@ def _build_verbatim_user_section(
     lose to any later change its narrative records. The oldest message quoted, the session's opening brief once
     carried, has its room reserved first and a larger per-message cap, so the budget never drops the task's own
     constraints (#169875).
+    Each is redacted whole: the cut and the "> " marks break up a key block, which no pattern matches after that.
     ``opening_only``: just a short quote of the ones older than the previous summary."""
     if opening_only:
         budget, cap = _ACTIVE_TASK_MAX_CHARS, _ACTIVE_TASK_MAX_CHARS // 2
@@ -187,7 +188,8 @@ def _build_verbatim_user_section(
     else:
         budget, cap = _LEAN_USER_MESSAGES_BUDGET_CHARS, _LEAN_USER_MESSAGE_MAX_CHARS
         region = [q for q in map(_region_quotable, reversed(turns)) if q is not None]
-        quotable = [q for q in region if not q.old] + [_Quotable(c.text, True) for c in carried] + [q for q in region if q.old]
+        previous = [_Quotable(_redact_compaction_text(c.text), True) for c in carried]
+        quotable = [q for q in region if not q.old] + previous + [q for q in region if q.old]
     opening = quotable.pop() if quotable and not opening_only else None
     reserved = min(_LEAN_OPENING_MESSAGE_MAX_CHARS, len(opening.content)) if opening else 0
     collected: list[str] = []
@@ -196,15 +198,16 @@ def _build_verbatim_user_section(
 
     def quote(item: _Quotable, limit: int, room: int) -> bool:
         nonlocal used
+        size = min(limit, room)
         text = item.content if item.row is None else _voice_transcripts.user_row_content(
-            item.row, item.content, quoted_lines=quoted, budget=min(limit, room)).strip()
+            item.row, item.content, quoted_lines=quoted, budget=size).strip()
         if len(text) > room and room <= ELISION_MARKER_MAX_LEN:
             return False  # no room for marker + content: a marker-only quote would overshoot the budget
-        clipped = elide(text, min(limit, room))
-        quoted.update(clipped.splitlines())  # compare original lines before redaction
+        clipped = clip_carried_quote(text, size) if item.row is None else elide(text, size)
+        quoted.update(clipped.splitlines())  # compare spoken lines before redaction
         used += len(clipped)
-        if not opening_only:
-            clipped = bounded_quote(text, clipped, min(limit, room), carried=item.row is None)
+        if not opening_only and text != item.content.strip():
+            clipped = _redact_compaction_text(clipped)
         if clipped:
             collected.append((f"{OLD_QUOTE_LABEL}\n" if item.old else "") + "> " + clipped.replace("\n", "\n> "))
         return True
@@ -349,10 +352,12 @@ Spend up to ~{{log_budget}} tokens of the total here — this section is the det
 
 def _build_anchor_index(turns: list[Message], *, searchable: bool = True, carried: Sequence[AnchorEntry] = ()) -> str:
     """Regex-harvest exact identifiers from the compacted region (LLM-free); per-category caps, most-frequent first.
+    Each message is redacted first: the URL and error patterns cut their match, and a URL cut before its ``@``
+    no longer shows that it holds a password.
     ``carried`` are the previous summary's entries: their counts seed the ranking, never re-scanned as text.
     ``searchable`` says whether the index may name ``session_search`` (the session can call it)."""
     contents = (_typed_user_text(m["content"]) if m.get("role") == "user" and isinstance(m.get("content"), str) else m.get("content") for m in turns)
-    text = "\n".join(c for c in contents if isinstance(c, str) and c)
+    text = "\n".join(_redact_compaction_text(c) for c in contents if isinstance(c, str) and c)
     return build_anchor_index(text, searchable=searchable, carried=carried)
 
 

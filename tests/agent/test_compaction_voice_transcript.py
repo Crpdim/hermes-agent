@@ -2,7 +2,10 @@
 
 import types
 
-from agent.compaction.context_compressor import ContextCompressor, _build_verbatim_user_section
+from agent.compaction.context_compressor import (
+    ContextCompressor, _LEAN_RECOVERY_HEADING, _LEAN_USER_MESSAGES_HEADING, _build_verbatim_user_section,
+)
+from agent.model_metadata import estimate_tokens_rough
 from agent.session_persistence import _db_flush_row
 from session_rules.display_kinds import PRESENTATION_KEY, USER_PRESENTATION
 from agent import turn_context
@@ -143,52 +146,133 @@ def test_verbatim_block_quotes_spoken_lines_once_and_no_other_view_carries_them(
     assert server._hud_surface_note(session, None) == ""  # an internal turn inherits nothing
 
 
-def test_quote_budget_preserves_complete_spoken_instructions():
-    def row(text, speech=""):
-        return {"role": "user", "content": text, "display_metadata": {_KEY: speech, PRESENTATION_KEY: USER_PRESENTATION}}
+def _voice_row(text, speech=""):
+    return {"role": "user", "content": text, "display_metadata": {_KEY: speech, PRESENTATION_KEY: USER_PRESENTATION}}
 
+
+def _budgeted_quotes(summary, compressor):
+    start = summary.index("\n\n" + _LEAN_USER_MESSAGES_HEADING)
+    quotes = summary[start:].partition("\n\n" + _LEAN_RECOVERY_HEADING)[0]
+    assert estimate_tokens_rough(repr(quotes)) <= compressor.max_summary_tokens
+    return quotes
+
+
+def test_quote_budget_preserves_complete_spoken_instructions():
     # A shorter budget must not bring back older lines skipped by the original character cap.
     speech = "User: newest\nUser: " + "检" * 3_890 + "\nUser: newest"
     compressor = ContextCompressor(model="test/model", config_context_length=100_000, quiet_mode=True)
     compressor.max_summary_tokens = 2_000
-    short = compressor._augment_summary_lean("", [row("start", ""), row("ok", speech)])
+    short = compressor._augment_summary_lean("", [_voice_row("start", ""), _voice_row("ok", speech)])
     assert short.count("User: newest") == 1 and "检" not in short
 
     older = "User: " + "检" * 500 + " Publish it."
     newer = "User: " + "阅" * 1_750 + " Keep it private."
-    short = compressor._augment_summary_lean("", [row("ok", older + "\n" + newer)])
+    short = compressor._augment_summary_lean("", [_voice_row("ok", older + "\n" + newer)])
     assert newer in short and "Publish it." not in short
 
     # Skip a long spoken line without dropping shorter lines on either side.
     speech = "User: Keep private.\nUser: " + "甲" * 2_100 + "\nUser: OK"
-    short = compressor._augment_summary_lean("", [row("", speech)])
+    short = compressor._augment_summary_lean("", [_voice_row("", speech)])
     assert "User: Keep private." in short and "User: OK" in short and "甲" not in short
 
     # A whole spoken line and a shorter typed passage fit together, in either order.
-    spoken = row("", "User: " + "乙" * 1_660 + " Keep private.")
-    typed = row("Publish " + "甲" * 950 + " next week.")
+    spoken = _voice_row("", "User: " + "乙" * 1_660 + " Keep private.")
+    typed = _voice_row("Publish " + "甲" * 950 + " next week.")
     for pair in ([typed, spoken], [spoken, typed]):
         short = compressor._augment_summary_lean("", pair)
         assert "Keep private." in short and "Publish " in short and "next week." in short
 
     # Shorten a long typed passage without dropping the short, complete voice note next to it.
-    mixed = row("Review " + "检查" * 1_300 + " next week.", "User: Keep private.")
+    mixed = _voice_row("Review " + "检查" * 1_300 + " next week.", "User: Keep private.")
     short = compressor._augment_summary_lean("", [mixed])
     assert "Review " in short and "next week." in short and "User: Keep private." in short
 
     # A voice-only row that cannot fit must not hide the preceding correction.
-    huge = row("", "User: " + "甲" * 2_500)
-    short = compressor._augment_summary_lean("", [row("Publish."), row("Keep private."), huge])
+    huge = _voice_row("", "User: " + "甲" * 2_500)
+    short = compressor._augment_summary_lean("", [_voice_row("Publish."), _voice_row("Keep private."), huge])
     assert "Keep private." in short and "甲" not in short
 
-    # A summary carries the rendered voice note across a restart. A later, smaller
-    # share must not drop "after approval" while retaining the apparent instruction.
+
+def test_restarting_with_a_smaller_budget_keeps_or_drops_the_whole_spoken_line():
+    # Never drop "after approval" while retaining the apparent instruction.
+    compressor = ContextCompressor(model="test/model", config_context_length=100_000, quiet_mode=True)
     line = "User: Send " + "甲" * 720 + " after approval " + "乙" * 720 + " today."
-    previous = compressor._augment_summary_lean("Goal", [row("Review.", line)])
+    previous = compressor._augment_summary_lean("Goal", [_voice_row("Review.", line)])
     assert line in previous
     restarted = ContextCompressor(model="test/model", config_context_length=64_000, quiet_mode=True)
     restarted.max_summary_tokens = 3_200
     restarted._previous_summary = previous
-    next_summary = restarted._augment_summary_lean("Goal", [row("Next " + "检" * 2_800 + " privately.", "")])
-    assert "> Review." in next_summary and "privately." in next_summary
-    assert "User: Send" not in next_summary and " today." not in next_summary
+    request = _voice_row("Next " + "检" * 2_800 + " privately.")
+    quotes = _budgeted_quotes(restarted._augment_summary_lean("Goal", [request]), restarted)
+    assert "> Review." in quotes and line in quotes and "Next " in quotes and "privately." in quotes
+
+    restarted.max_summary_tokens = 1_200
+    tight = _budgeted_quotes(restarted._augment_summary_lean("Goal", [request]), restarted)
+    assert "> Review." in tight and "Next " in tight and "privately." in tight
+    assert not any(part in tight for part in ("User: Send", "甲", "after approval", "乙", " today."))
+
+
+def test_quote_budget_prefers_the_latest_spoken_correction():
+    # Shorten the typed passage before accepting a shorter, superseded voice instruction.
+    small = ContextCompressor(model="test/model", config_context_length=8_192, quiet_mode=True)
+    request = "Review " + "甲" * 235 + " today."
+    correction = "User: " + "乙" * 130 + " Keep it private."
+    short = small._augment_summary_lean("", [_voice_row(request, "User: Publish it.\n" + correction)])
+    quotes = _budgeted_quotes(short, small)
+    assert correction in quotes and "Publish it." not in quotes
+    assert "Review " in quotes and " today." in quotes and quotes.count("chars omitted") == 1
+
+    # When the last line alone is too large, the earlier complete line still fits.
+    short = small._augment_summary_lean("", [_voice_row(request, "User: Wait for approval.\nUser: " + "乙" * 600)])
+    assert request in short and "User: Wait for approval." in short and "乙" not in short
+
+    # The English omission marker is longer than the typed Chinese text, but costs fewer tokens.
+    typed = "整理草稿。" + "乙" * 72 + "列出改动。"
+    latest = "User: " + "丙" * 250 + "绝对不要对外发布。"
+    short = small._augment_summary_lean("", [_voice_row(typed, "User: 可以直接发布。\n" + latest)])
+    quotes = _budgeted_quotes(short, small)
+    assert latest in quotes and "可以直接发布" not in quotes
+    assert "整理草稿。" in quotes and "列出改动。" in quotes and "chars omitted" in quotes
+
+    # An opening with no typed text needs room for a whole line, too.
+    opening = "User: " + "首" * 150 + " No uploads."
+    short = small._augment_summary_lean("", [_voice_row("", opening), _voice_row(request, "User: Keep private.")])
+    quotes = _budgeted_quotes(short, small)
+    assert opening in quotes and "User: Keep private." in quotes and " today." in quotes
+
+
+def test_carried_brief_leaves_room_for_a_spoken_correction():
+    compressor = ContextCompressor(model="test/model", config_context_length=8_192, quiet_mode=True)
+    brief = _voice_row("First " + "首" * 250 + " end.")
+    correction = "User: " + "乙" * 205 + " Keep it private."
+    request = _voice_row("Review " + "甲" * 160 + " today.", "User: Publish it.\n" + correction)
+    compressor._previous_summary = compressor._augment_summary_lean("Goal", [brief])
+    summary = compressor._augment_summary_lean("Goal", [request])
+    quotes = _budgeted_quotes(summary, compressor)
+    assert correction in quotes and "Publish it." not in quotes
+    assert "Review " in quotes and " today." in quotes
+    assert "First " in quotes and " end." in quotes and quotes.count("chars omitted") == 2
+
+    # The next compaction must still carry the original brief, not promote the correction to opening.
+    compressor._previous_summary = summary
+    following = _budgeted_quotes(compressor._augment_summary_lean("Goal", [_voice_row("Next.")]), compressor)
+    assert "First " in following and " end." in following and following.count("chars omitted") == 1
+
+
+def test_spoken_correction_in_the_brief_survives_a_typed_follow_up():
+    compressor = ContextCompressor(model="test/model", config_context_length=8_192, quiet_mode=True)
+    correction = "User: " + "乙" * 185 + " Keep it private."
+    brief = _voice_row("Draft.", "User: Publish it.\n" + correction)
+    compressor._previous_summary = compressor._augment_summary_lean("Goal", [brief])
+    request = _voice_row("Format " + "甲" * 150 + " as a table.")
+    quotes = _budgeted_quotes(compressor._augment_summary_lean("Goal", [request]), compressor)
+    assert "Draft." in quotes and correction in quotes
+    assert "Format " in quotes and " as a table." in quotes
+
+    # A spoken line too big for the entire section must not crowd out the follow-up either.
+    compressor._previous_summary = None
+    brief = _voice_row("First " + "甲" * 500 + " end.", "User: " + "乙" * 600)
+    request = _voice_row("Review " + "丙" * 350 + " privately.")
+    quotes = _budgeted_quotes(compressor._augment_summary_lean("Goal", [brief, request]), compressor)
+    assert "First " in quotes and " end." in quotes and "乙" not in quotes
+    assert "Review " in quotes and " privately." in quotes
