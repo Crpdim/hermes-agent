@@ -222,11 +222,13 @@ def test_short_terms_beside_long_cjk_words_keep_the_boolean_expression(backend, 
 
 def test_mixed_cjk_terms_respect_phrase_boundaries_and_the_query_cap(backend, scope_a):
     rows = seed_rows(backend, scope_a, "phrases", [
-        ("user", "向量数据库 AI*"), ("user", "AI 向量数据库"), ("user", "向量数据库"), ("user", "other"),
+        ("user", "向量数据库 AI*"), ("user", "AI 向量数据库"), ("user", "向量数据库"), ("user", "AI*  消息检索"),
     ])
     # CONTRACT: a quoted phrase is one operand; a star inside quotes is literal.
     assert ids(backend, scope_a, '"向量数据库 AI"') == rows[:1]
     assert ids(backend, scope_a, '向量数据库 AND "AI*"') == rows[:1]
+    assert ids(backend, scope_a, '"AI*  消息检索" OR xx') == rows[3:]
+    assert ids(backend, scope_a, '"AI* 向量数据库" OR xx') == []
     assert set(ids(backend, scope_a, '向量数据库"AI"')) == set(rows[:2])
     assert ids(backend, scope_a, "向量数据库 OR NOT abc") == []
     for invalid in ('""', '"\x00A"', "a\x00b"):

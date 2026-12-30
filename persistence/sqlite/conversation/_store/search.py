@@ -1,6 +1,7 @@
 """Message search over the FTS5 and trigram indexes with the LIKE fallbacks, and the index rebuild."""
 
 
+import json
 import logging
 import re
 import sqlite3
@@ -20,7 +21,10 @@ from persistence.sqlite._schema_ddl import (
     FTS_STALE_KEY, FTS_TOOL_CONTENT_PREFIX_CHARS, FTS_TRIGRAM_EXCLUDED_SOURCES, fts_trigram_session_sql,
 )
 from persistence.sqlite.conversation._store.messages import _decode_content, _row_to_message_dict, get_messages_around
-from persistence.sqlite.conversation._store.uid_projection import has_uid_index, recall_visible_sql, search_representative_sql, search_timestamp_sql
+from persistence.sqlite.conversation._store.uid_projection import (
+    recall_visible_sql, search_representative_sql, search_timestamp_sql, search_visible_sql,
+)
+from persistence.sqlite.conversation._store.uid_rows import uid_source
 from persistence.sqlite.conversation._store.sessions import list_sessions_rich
 from persistence.sqlite.conversation._store.sql_common import (
     MAX_FTS5_QUERY_CHARS, _in_one_read, escape_like as _escape_like, sender_scope_sql,
@@ -150,13 +154,9 @@ def _strip_cjk_wildcards(raw_query: str) -> str:
     """
     if "*" not in raw_query:
         return raw_query
-    stripped: list[str] = []
-    for token in raw_query.split():
-        if token.upper() in _FTS_OPERATORS:
-            stripped.append(token)
-        else:
-            stripped.append(token.rstrip("*") or token)
-    return " ".join(stripped) or raw_query
+    # A star before whitespace inside a quoted phrase is literal.
+    words = re.findall(r'(?:"[^"]*"|[^\s"])+', raw_query)
+    return " ".join(token.rstrip("*") or token for token in words) or raw_query
 
 
 def _flatten_text(decoded: Any) -> str:
@@ -167,11 +167,12 @@ def _flatten_text(decoded: Any) -> str:
     return decoded if isinstance(decoded, str) else ""
 
 
-def _search_select_sql(snippet_sql: str, from_sql: str, where: list[str], order_by: str, limit_sql: str, conn=None) -> str:
+def _search_select_sql(snippet_sql: str, from_sql: str, where: list[str], order_by: str, limit_sql: str,
+                       projection: Optional[tuple[str, str]] = None) -> str:
     """Display search orders by the projected timestamp; audit keeps physical clocks."""
     tail = _SEARCH_SELECT_TAIL
-    if _displayed(where):
-        stamp, join = search_timestamp_sql(conn)
+    if projection is not None:
+        stamp, join = projection
         from_sql += join
         tail = tail.replace("m.timestamp", f"{stamp} AS timestamp")
         order_by = order_by.replace("m.timestamp", "timestamp")
@@ -187,12 +188,6 @@ def _search_select_sql(snippet_sql: str, from_sql: str, where: list[str], order_
         """
 
 
-def _displayed(where: list[str]) -> bool:
-    """A display-scoped search (live and compaction-archived rows): one hit per message uid. Audit
-    (``include_inactive``) and archive-scoped (``compacted_in_session``) reads stay raw."""
-    return "(m.active = 1 OR m.compacted = 1)" in where
-
-
 # A rewound row whose text survives nowhere else: compaction replaced it with a rewritten copy (same uid, different
 # content; a demoted tool result's stub), live or archived by a later compaction. Undo rows and verbatim carried
 # copies have no such twin.
@@ -202,24 +197,32 @@ SUPERSEDED_ORIGINAL_SQL = (
     "AND twin.id <> m.id AND (twin.active = 1 OR twin.compacted = 1) AND twin.content IS NOT m.content))")
 
 
+def _session_scope(ids: list[str]) -> tuple[str, str]:
+    """One binding per scope. A single equality lets the session index deliver a page in order."""
+    if len(ids) == 1:
+        return "= ?", ids[0]
+    return "IN (SELECT value FROM json_each(?))", json.dumps(ids)
+
+
 def _search_filter_clauses(
-    where: list[str], params: list, *, include_inactive: bool, source_filter: Optional[list[str]],
+    conn, where: list[str], params: list, *, include_inactive: bool, source_filter: Optional[list[str]],
     exclude_sources: Optional[list[str]], role_filter: Optional[list[str]],
     after_ts: Optional[int] = None, before_ts: Optional[int] = None,
     session_ids: Optional[list[str]] = None, compacted_in_session: str | list[str] | None = None,
-    sender_scope: Optional[SenderScope] = None) -> None:
-    """Append the visibility/source/role/session-start predicates every search route shares. Live
+    sender_scope: Optional[SenderScope] = None) -> Optional[tuple[str, str]]:
+    """Append shared search filters and return the display timestamp and join, if needed. Live
     rows (active=1) AND compaction-archived rows (compacted=1) are discoverable; only
     rewind/undo rows (active=0, compacted=0) are hidden. ``after_ts``/``before_ts`` bound
     ``sessions.started_at`` (inclusive / exclusive) and ``session_ids`` scopes to those
     sessions, both inside the query so LIMIT cannot be filled by out-of-scope hits. ``compacted_in_session``
     keeps only that session's rows that left its live transcript: compaction-archived rows plus
     superseded originals (``SUPERSEDED_ORIGINAL_SQL``)."""
+    sessions = _session_scope(session_ids) if session_ids is not None else None
+    owners = sessions
     if compacted_in_session is not None:
-        owners = [compacted_in_session] if isinstance(compacted_in_session, str) else compacted_in_session
-        where.append(f"m.session_id IN ({','.join('?' for _ in owners) or 'NULL'}) "
-                     f"AND (m.compacted = 1 OR {SUPERSEDED_ORIGINAL_SQL})")
-        params.extend(owners)
+        owners = _session_scope([compacted_in_session] if isinstance(compacted_in_session, str) else compacted_in_session)
+        where.append(f"m.session_id {owners[0]} AND (m.compacted = 1 OR {SUPERSEDED_ORIGINAL_SQL})")
+        params.append(owners[1])
     elif not include_inactive:
         where.append("(m.active = 1 OR m.compacted = 1)")
     # display_kind="hidden" rows are model-facing scaffolding the person never saw; a hit would confuse.
@@ -239,21 +242,30 @@ def _search_filter_clauses(
     if before_ts is not None:
         where.append("s.started_at < ?")
         params.append(int(before_ts))
-    if session_ids is not None:
-        where.append(f"m.session_id IN ({','.join('?' for _ in session_ids) or 'NULL'})")
-        params.extend(session_ids)
+    if sessions is not None:
+        where.append(f"m.session_id {sessions[0]}")
+        params.append(sessions[1])
     if sender_scope is not None:
         clause, scope_params = sender_scope_sql(sender_scope)
         where.append(clause)
         params.extend(scope_params)
 
-
-def _one_copy_terms(where: list[str], conn) -> list[str]:
-    """The one-hit-per-message filter for the scope *where* selects; applied before LIMIT so copies can't fill it."""
-    if not (shown := _displayed(where)) and not any(SUPERSEDED_ORIGINAL_SQL in term for term in where):
-        return []
-    # An undone message's archived copies are no hits either; without the uid index that check would rescan the session per match.
-    return [search_representative_sql(conn, left_live=not shown), *([recall_visible_sql(conn)] if has_uid_index(conn) else [])]
+    if include_inactive and compacted_in_session is None:
+        return None  # Audit reads keep physical rows and timestamps.
+    # Pick the lookup once: the representative predicate and its timestamp join must
+    # agree even if the uid backfill finishes while the statement is being built.
+    by_uid = None if conn is None else uid_source(conn)
+    left_live = compacted_in_session is not None
+    scope = ""
+    if not by_uid and owners is not None:
+        # Bound both grouped reads to the requested sessions. The timestamp join
+        # precedes WHERE and the snippet anchor is prepended by the caller.
+        scope = f" AND session_id {owners[0]}"
+        if not left_live:
+            params.insert(0, owners[1])
+        params.append(owners[1])
+    where.extend((search_representative_sql(by_uid, left_live=left_live), search_visible_sql(by_uid, scope)))
+    return None if left_live else search_timestamp_sql(by_uid, scope)
 
 
 _SEARCH_MESSAGE_RESULT_FIELDS = (
@@ -578,13 +590,12 @@ def _fts_match_sql(plan: _IndexQuery, order_by_sql: str, *, limit: int, offset: 
                    conn=None, **filters) -> tuple[str, list]:
     """MATCH query + params against one FTS5 index joined to messages/sessions."""
     where, params = plan.conditions()
-    _search_filter_clauses(where, params, **filters)
-    where.extend(_one_copy_terms(where, conn))
+    projection = _search_filter_clauses(conn, where, params, **filters)
     params.extend([limit, offset])
     snippet, source, order_by_sql = plan.selection(order_by_sql)
     if not plan.match:
         params.insert(0, plan.anchor)
-    return _search_select_sql(snippet, source, where, order_by_sql, "LIMIT ? OFFSET ?", conn), params
+    return _search_select_sql(snippet, source, where, order_by_sql, "LIMIT ? OFFSET ?", projection), params
 
 
 class _FtsBackfillPending(Exception):
@@ -709,13 +720,15 @@ def _match_rows(holder: StoreHolder, plan: _IndexQuery, order_by_sql: str, *, fa
         return None
 
 
-def _like_rows(holder: StoreHolder, where: list[str], params: list, *, order_by: str, limit_sql: str) -> list[dict[str, Any]]:
-    """Canonical-table LIKE scan; ``params[0]`` is the snippet anchor term."""
+def _like_rows(holder: StoreHolder, predicate: str, params: list, anchor: str, *, order_by_sql: str,
+               limit: int, offset: int, **filters) -> list[dict[str, Any]]:
+    """Canonical-table LIKE scan; the snippet anchor is the first binding."""
 
     def read(conn):
-        terms = [*where, *_one_copy_terms(where, conn)]
-        sql = _search_select_sql(_LIKE_SNIPPET_SQL, "messages m", terms, order_by, limit_sql, conn)
-        return conn.execute(sql, params).fetchall()
+        where, args = [f"({predicate})"], params.copy()
+        projection = _search_filter_clauses(conn, where, args, **filters)
+        sql = _search_select_sql(_LIKE_SNIPPET_SQL, "messages m", where, order_by_sql, "LIMIT ? OFFSET ?", projection)
+        return conn.execute(sql, [anchor, *args, limit, offset]).fetchall()
 
     return [dict(row) for row in holder._read_retrying_ioerr(read)]
 
@@ -764,11 +777,9 @@ def _search_messages_like_fallback(
     predicate, params, snippet_term = _compile_like_boolean_query(query)
     if not predicate or snippet_term is None:
         return []
-    where = [f"({predicate})"]
-    _search_filter_clauses(where, params, **filters)
     order = "ASC" if isinstance(sort, str) and sort.strip().lower() == "oldest" else "DESC"
-    return _like_rows(holder, where, [snippet_term, *params, limit, offset],
-                           order_by=f"ORDER BY m.timestamp {order}, m.id {order}", limit_sql="LIMIT ? OFFSET ?")
+    return _like_rows(holder, predicate, params, snippet_term, limit=limit, offset=offset,
+                      order_by_sql=f"ORDER BY m.timestamp {order}, m.id {order}", **filters)
 
 
 def _refresh_fts_stale_state(holder: StoreHolder) -> None:
@@ -1007,8 +1018,7 @@ def _search_left_live_pages(holder: StoreHolder, query: str, owners: list[str], 
             if not (waiting := [sid for sid in owners if sid not in pages]):
                 break
             where, params = plan.conditions()
-            _search_filter_clauses(where, params, compacted_in_session=waiting, **filters)
-            where.extend(_one_copy_terms(where, conn))
+            _search_filter_clauses(conn, where, params, compacted_in_session=waiting, **filters)
             snippet, source, order = plan.selection(order_by)
             ranked: dict[str, list[int]] = {}
             unfilled = len(waiting)
@@ -1116,23 +1126,9 @@ def _search_cjk(holder: StoreHolder, query: str, wants_unindexed_rows: bool, rou
     raw_query = cleaned.strip('"').strip()
     non_op_tokens = _non_operator_tokens(raw_query) or [raw_query]
     like_params: list = [p for tok in non_op_tokens for p in _like_params(tok)]
-    like_where = [f"({' OR '.join([_LIKE_ANY_COLUMN_SQL] * len(non_op_tokens))})"]
-    _search_filter_clauses(
-        like_where,
-        like_params,
-        include_inactive=route["include_inactive"],
-        source_filter=route["source_filter"],
-        exclude_sources=route["exclude_sources"],
-        role_filter=route["role_filter"],
-        after_ts=route["after_ts"],
-        before_ts=route["before_ts"],
-        session_ids=route["session_ids"],
-        compacted_in_session=route["compacted_in_session"],
-        sender_scope=route["sender_scope"],
-    )
-    # instr() for the snippet uses the first search token.
-    return _like_rows(holder, like_where, [non_op_tokens[0], *like_params, route["limit"], route["offset"]],
-                           order_by="ORDER BY m.timestamp DESC", limit_sql="LIMIT ? OFFSET ?")
+    predicate = " OR ".join([_LIKE_ANY_COLUMN_SQL] * len(non_op_tokens))
+    like_route: _SearchRoute = {**route, "order_by_sql": "ORDER BY m.timestamp DESC"}
+    return _like_rows(holder, predicate, like_params, non_op_tokens[0], **like_route)
 
 
 def search_sessions_by_id(

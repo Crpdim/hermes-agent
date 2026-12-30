@@ -61,7 +61,8 @@ def _strip_cjk_wildcards(text: str) -> str:
     """Trailing ``*`` dropped from each non-operator word unless it is all stars (``_strip_cjk_wildcards``)."""
     if "*" not in text:
         return text
-    return " ".join(t if t.upper() in _OPERATORS else (t.rstrip("*") or t) for t in text.split()) or text
+    words = re.findall(r'(?:"[^"]*"|[^\s"])+', text)
+    return " ".join(t.rstrip("*") or t for t in words) or text
 
 
 def sanitize_query(query: str) -> str:
