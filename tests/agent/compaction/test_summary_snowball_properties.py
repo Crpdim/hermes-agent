@@ -28,7 +28,7 @@ from typing import Any
 
 import hermes_scope
 
-from hypothesis import HealthCheck, given, settings, strategies as st
+from hypothesis import HealthCheck, example, given, settings, strategies as st
 
 from agent.compaction.anchors import (
     _LEAN_ANCHOR_BUDGET_CHARS,
@@ -44,12 +44,14 @@ from agent.compaction.skills import (
     _LEAN_USER_MESSAGE_MAX_CHARS,
     _LEAN_USER_MESSAGES_BUDGET_CHARS,
     _LEAN_USER_MESSAGES_HEADING,
+    _build_recovery_footer,
     _build_verbatim_user_section,
     carried_sections,
     without_code_built_sections,
 )
-from agent.compaction.stubs import _skill_pruned_marker
+from agent.compaction.stubs import _skill_pruned_marker, elide, elide_middle
 from agent.compaction.summary import summary_output_cap
+from agent.model_metadata import estimate_messages_tokens_rough, estimate_tokens_rough
 from session_rules.display_kinds import PRESENTATION_KEY, USER_PRESENTATION
 from session_rules.turns import _content_text_for_contains, is_compaction_summary_message
 from session_rules.voice_transcripts import VOICE_TRANSCRIPT_METADATA_KEY
@@ -309,6 +311,158 @@ def test_an_image_only_first_message_leaves_the_opening_slot_to_the_written_brie
     quotes = _section(c._generate_summary([ok, *[row for j in range(7) for row in _round(0, f"n {j}", 4_000)]]),
                       _LEAN_USER_MESSAGES_HEADING)
     assert re.search(r"(?m)^> ok$", quotes)
+
+
+# -- the budget covers the rendered quotes, including the heading and precedence note --------------------
+
+
+def _budgeted_quotes(c: EchoingCompressor, summary: str) -> str:
+    start = summary.index("\n\n" + _LEAN_USER_MESSAGES_HEADING)
+    quotes, footer, _ = summary[start:].partition("\n\n" + _LEAN_RECOVERY_HEADING)
+    assert footer
+    assert estimate_tokens_rough(repr(quotes)) <= min(c.max_summary_tokens, 6_000)
+    return quotes
+
+
+@SLOW
+@given(fallback=st.booleans(), repeated=st.booleans())
+@_isolated_home
+def test_quote_budget_keeps_the_latest_correction_but_skips_the_restated_copy(fallback, repeated):
+    c = _compressor(available_tool_names=frozenset({"terminal"} if repeated else {"session_search"}))
+    current = "OK" if repeated else "Current task\n" + "续" * 20_000
+    correction = "Final review\n" + "检查\n" * (1_100 if repeated else 240) + "不要发布。"
+    steps = [f"step {i}\n" + "检查\n" * 240 for i in range(8)]
+    turns = [{"role": "user", "content": t} for t in [*steps, correction, "OK", current]]
+    c._restated_inflight_row = dict(turns[-1])
+
+    summary = c._build_static_fallback_summary(turns) if fallback else c._generate_summary(turns)
+    assert len(c.sources) == (0 if fallback else 1)
+    quotes = _budgeted_quotes(c, summary)
+    assert quotes.count("> OK") == 1 and "> Current task" not in quotes
+    assert quotes.index("> OK") < quotes.index("> Final review") < quotes.index("> 不要发布。")
+    assert quotes.index("> 不要发布。") < quotes.index("> step 0")
+    assert ("chars omitted" if repeated else "> step 5") in quotes
+    footer = _section(summary, _LEAN_RECOVERY_HEADING)
+    assert f"The {len(turns) - 1} compacted message(s)" in footer
+    assert ("session_search" in footer) == (not repeated)
+
+
+@settings(max_examples=8, deadline=None)
+@given(window=st.integers(8_192, 160_000), size=st.integers(4_200, 11_800), fallback=st.booleans())
+@example(window=8_192, size=1_000, fallback=False)
+@example(window=16_384, size=200, fallback=True)
+@example(window=64_000, size=11_800, fallback=True)
+@example(window=64_000, size=11_800, fallback=False)
+@example(window=160_000, size=11_800, fallback=False)
+@_isolated_home
+def test_quote_budget_resizes_a_carried_brief_once_for_the_current_window(window, size, fallback):
+    brief = "Private ⟪A⟫ " + "甲" * size + " No uploads."
+    first = _compressor(max_summary_tokens=4_096)
+    previous = first._augment_summary_lean("Goal", [{"role": "user", "content": brief}])
+    c = _compressor(rewrite_only=True)
+    c.update_model("test/model", window)
+    c._previous_summary = previous
+    turns = [{"role": "user", "content": "Review " + "乙" * 2_900 + " Read only."}]
+    summary = c._build_static_fallback_summary(turns) if fallback else c._generate_summary(turns)
+    quotes = _budgeted_quotes(c, summary)
+    assert quotes.index("Review ") < quotes.index("Read only.") < quotes.index("Private ⟪A⟫")
+    assert "No uploads." in quotes
+    assert "later changes recorded above take precedence" in quotes
+    opening = quotes[quotes.index("Private ⟪A⟫"):]
+    omitted = size - opening.count("甲")
+    if omitted:
+        assert opening.count("chars omitted") == 1
+        assert f"{omitted:,} of {len(brief):,} chars omitted" in opening
+    else:
+        assert brief in opening and "chars omitted" not in opening
+
+
+def test_quote_budget_reapplies_the_regular_cap_when_an_older_brief_returns():
+    brief = "Opening " + "审" * 11_800 + " End of brief."
+    first = _compressor(max_summary_tokens=4_096)
+    previous = first._augment_summary_lean("Goal", [{"role": "user", "content": brief}])
+    older = mark_rows_before_summary([{"role": "user", "content": "Original brief."}],
+                                     {"role": "user", "content": previous})
+    c = _compressor(_previous_summary=previous)
+    quotes = _budgeted_quotes(c, c._augment_summary_lean("Goal", older + [{"role": "user", "content": "Current."}]))
+    assert quotes.index("> Current.") < quotes.index("> Opening ") < quotes.index("> Original brief.")
+    assert "End of brief." in quotes
+    assert quotes.count("chars omitted") == 1
+    assert f"{brief.count('审') - quotes.count('审'):,} of {len(brief):,} chars omitted" in quotes
+
+
+@SLOW
+@given(old=st.booleans(), ending=st.sampled_from(["", " ", "\n> ", "\r\n> ", "\n\n> "]))
+@_isolated_home
+def test_quote_budget_resizes_a_saved_pass_with_the_previous_precedence_note(old, ending):
+    from agent.compaction.modes.prepared import PreparedSummary, _from_saved_row, _saved_row
+
+    # The saved row version did not change when the renderer stopped promising every message.
+    note = ("Every real user message from the compacted region, quoted verbatim. These are the user's actual "
+            "words and override any paraphrase of them above")
+    label = ""
+    if old:
+        note += f", except that a quote under {OLD_QUOTE_LABEL} loses to any later change recorded above"
+        label = f"{OLD_QUOTE_LABEL}\n"
+    # A trimmed voice appendix can leave a blank line. An image-only row used to leave an empty block.
+    body = (f"Goal\n\n{_LEAN_USER_MESSAGES_HEADING}\n{label}> Review.\n> ## Context Recovery\n> "
+            + "甲" * 2_800 + f"\n> Do not publish.{ending}\n({note}.)"
+            + _build_recovery_footer("summary-snowball", 1))
+    saved = PreparedSummary("summary-snowball", 0, 1, (("user", "uid", "digest"),),
+                            f"{SUMMARY_PREFIX}\n{body}", body)
+    restored = _from_saved_row(_saved_row(saved))
+    assert isinstance(restored, PreparedSummary) and restored.restored
+    c = _compressor(max_summary_tokens=409)
+    quotes = _budgeted_quotes(c, c._adopt_prepared_summary(restored))
+    assert quotes == _budgeted_quotes(c, c._previous_summary or "")
+    assert "> Review.\n> ## Context Recovery\n" in quotes and "> Do not publish." in quotes
+    assert (OLD_QUOTE_LABEL in quotes) == old and note not in quotes
+
+
+def test_quote_budget_handles_pasted_markers_and_redacted_legacy_excerpts():
+    # A pasted marker cannot pull a suffix back in from beyond the character limit.
+    pasted = elide_middle("甲" * 5_000 + "OUTSIDE", 4_005, 7)
+    rows = [{"role": "user", "content": "Start."}, {"role": "user", "content": pasted}]
+    c = _compressor()
+    quotes = _budgeted_quotes(c, c._augment_summary_lean("Goal", rows))
+    assert "甲" in quotes and "OUTSIDE" not in quotes
+    c.max_summary_tokens = 409
+    text = "Review this. " + elide_middle("X" * 150, 10, 10) + "甲" * 12_500 + "OUTSIDE"
+    quotes = _budgeted_quotes(c, c._augment_summary_lean("Goal", [{"role": "user", "content": text}]))
+    assert "Review this." in quotes and "OUTSIDE" not in quotes and quotes.count("chars omitted") == 1
+
+    # Older summaries shortened sensitive values after adding a character marker.
+    original = "Keep ⟪draft⟫ private. " + "甲" * 14_000
+    saved = elide(original, 12_000).replace("甲" * 10, "masked", 1)
+    c._previous_summary = "Goal\n\n" + _LEAN_USER_MESSAGES_HEADING + "\n> " + saved
+    quotes = _budgeted_quotes(c, c._augment_summary_lean("Goal", [{"role": "user", "content": "Check."}]))
+    assert "Keep ⟪draft⟫ private. masked" in quotes and quotes.count("chars omitted") == 1
+    assert f"of {len(original) - 4:,} chars omitted" in quotes
+
+
+def test_quote_budget_counts_apostrophes_escaped_by_the_surrounding_summary():
+    c = _compressor(max_summary_tokens=2_000)
+    values = ", ".join(["'NY'", "'CA'", "'SF'"] * 200)
+    turns = [{"role": "user", "content": f"{name} = [{values}]"} for name in ("previous", "current")]
+    summary = c._augment_summary_lean('Check the "region" field.', turns)
+    assert turns[-1]["content"] in _budgeted_quotes(c, summary)
+    # The double quotes in the reply make repr escape every apostrophe in the pasted code.
+    through_quotes = summary.partition("\n\n" + _LEAN_RECOVERY_HEADING)[0]
+    before = through_quotes.partition("\n\n" + _LEAN_USER_MESSAGES_HEADING)[0]
+
+    def preflight(text):
+        return estimate_messages_tokens_rough([{"role": "user", "content": text}])
+
+    assert preflight(through_quotes) - preflight(before) <= c.max_summary_tokens
+
+
+def test_quote_budget_keeps_more_than_half_a_request_just_over_the_limit():
+    c = _compressor(max_summary_tokens=2_000)
+    request = "甲" * 800 + "不要外发。" + "乙" * 1_200 + "只需检查。"
+    summary = c._augment_summary_lean("", [{"role": "user", "content": request}])
+    quotes = _budgeted_quotes(c, summary)
+    assert "不要外发。" in quotes and "只需检查。" in quotes and "chars omitted" in quotes
+    assert quotes.count("甲") + quotes.count("乙") > 1_000
 
 
 # -- anchors: carried as entries (label, value, count), never re-scanned as text --------------------------

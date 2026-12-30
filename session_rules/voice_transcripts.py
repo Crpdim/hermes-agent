@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Optional
 
-from session_rules.spoken import SPOKEN_HEAD, newest_fitting_lines, with_spoken_lines
+from session_rules.spoken import SPOKEN_HEAD, with_spoken_lines
 
 #: ``display_metadata`` key of a GPT-Live delegation's user row: the spoken exchange its voice note carried,
 #: recorded when the note is composed (agent/turn_context.py) so compaction never parses ``api_content``.
@@ -77,6 +77,10 @@ def user_row_content(msg: Mapping[str, Any], text: Any = None, *, quoted_lines: 
     if quoted_lines is not None:
         spoken = [line for line in spoken if line.startswith("User:") and line not in quoted_lines]
     if budget is not None:
-        room = budget - len(text) - len(SPOKEN_HEAD) - 2  # "\n" before head, "\n]" after; 1 per line
-        spoken = newest_fitting_lines(spoken, room, lambda line: len(line) + 1)
+        room, kept = budget - len(text) - len(SPOKEN_HEAD) - 2, []  # "\n" before head, "\n]" after; 1 per line
+        for line in reversed(spoken):  # a line too long for what is left is skipped, older ones still fill
+            if len(line) + 1 <= room:
+                room -= len(line) + 1
+                kept.append(line)
+        spoken = kept[::-1]
     return with_spoken_lines(text, spoken)

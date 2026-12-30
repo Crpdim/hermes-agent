@@ -33,7 +33,7 @@ from agent.compaction.quotes import (
     _LEAN_USER_MESSAGES_HEADING,
     _LEAN_USER_MESSAGE_MAX_CHARS,
     _parse_quotes,
-    clip_carried_quote,
+    clip_quote,
     format_user_quotes,
 )
 from agent.compaction.stubs import (
@@ -47,6 +47,7 @@ from agent.compaction.stubs import (
 )
 from agent.compaction._scaffolding import HOOK_WAKE_PREFIX
 from session_rules import turns as _turns, voice_transcripts as _voice_transcripts
+from session_rules.spoken import split_spoken_lines
 from session_rules.turns import _content_text_for_contains
 
 Message = dict[str, Any]
@@ -188,7 +189,7 @@ def _build_verbatim_user_section(
     else:
         budget, cap = _LEAN_USER_MESSAGES_BUDGET_CHARS, _LEAN_USER_MESSAGE_MAX_CHARS
         region = [q for q in map(_region_quotable, reversed(turns)) if q is not None]
-        previous = [_Quotable(_redact_compaction_text(c.text), True) for c in carried]
+        previous = [_Quotable(_redact_compaction_text(c.text), True) for c in carried if c.text]
         quotable = [q for q in region if not q.old] + previous + [q for q in region if q.old]
     opening = quotable.pop() if quotable and not opening_only else None
     reserved = min(_LEAN_OPENING_MESSAGE_MAX_CHARS, len(opening.content)) if opening else 0
@@ -196,14 +197,27 @@ def _build_verbatim_user_section(
     quoted: set[str] = set()
     used = 0
 
+    allow_speech = True
+
+    def content(item: _Quotable, limit: int | None = None) -> str:
+        if item.row is None:
+            return item.content
+        return _voice_transcripts.user_row_content(
+            item.row, item.content, quoted_lines=quoted, budget=limit).strip()
+
     def quote(item: _Quotable, limit: int, room: int) -> bool:
-        nonlocal used
+        nonlocal used, allow_speech
         size = min(limit, room)
-        text = item.content if item.row is None else _voice_transcripts.user_row_content(
-            item.row, item.content, quoted_lines=quoted, budget=size).strip()
-        if len(text) > room and room <= ELISION_MARKER_MAX_LEN:
+        text = content(item, size if opening_only else None)
+        typed, spoken = (text, []) if opening_only else split_spoken_lines(text)
+        if len(typed) > room and room <= ELISION_MARKER_MAX_LEN:
             return False  # no room for marker + content: a marker-only quote would overshoot the budget
-        clipped = clip_carried_quote(text, size) if item.row is None else elide(text, size)
+        if opening_only:
+            clipped = elide(text, size)
+        else:
+            clipped = clip_quote(typed, spoken if allow_speech else [], size, carried=item.row is None, cap=limit)
+            if spoken and split_spoken_lines(clipped)[1] != spoken:
+                allow_speech = False
         quoted.update(clipped.splitlines())  # compare spoken lines before redaction
         used += len(clipped)
         if not opening_only and text != item.content.strip():
@@ -212,9 +226,12 @@ def _build_verbatim_user_section(
             collected.append((f"{OLD_QUOTE_LABEL}\n" if item.old else "") + "> " + clipped.replace("\n", "\n> "))
         return True
 
-    for item in quotable:
+    for i, item in enumerate(quotable):
         room = budget - reserved - used
         if room <= 0 or not quote(item, cap, room):
+            # The reserved opening can outlive an entire later voice note.
+            if opening and allow_speech and split_spoken_lines(content(opening))[1]:
+                allow_speech = not any(split_spoken_lines(content(q))[1] for q in quotable[i:])
             break
     if opening is not None:
         quote(opening, _LEAN_OPENING_MESSAGE_MAX_CHARS, budget - used)

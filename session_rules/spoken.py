@@ -1,19 +1,8 @@
 """Render a live voice note and recover whole user lines from a quote in a saved summary."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 
 SPOKEN_HEAD = "[Spoken in the live voice call before this message (transcript, newest last):\n"
-
-
-def newest_fitting_lines(lines: list[str], room: int, cost: Callable[[str], int]) -> list[str]:
-    """Prefer recent whole lines, skipping a line too long for the remaining space."""
-    kept = []
-    for line in reversed(lines):
-        size = cost(line)
-        if size <= room:
-            room -= size
-            kept.append(line)
-    return kept[::-1]
 
 
 def with_spoken_lines(text: str, spoken: Sequence[str]) -> str:

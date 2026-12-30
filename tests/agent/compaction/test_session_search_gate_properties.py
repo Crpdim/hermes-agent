@@ -35,6 +35,8 @@ import hermes_scope
 from hypothesis import HealthCheck, given, settings, strategies as st
 
 from agent.compaction.context_compressor import ContextCompressor
+from agent.compaction.skills import _LEAN_RECOVERY_HEADING, _LEAN_USER_MESSAGES_HEADING
+from agent.model_metadata import estimate_tokens_rough
 from session_rules.turns import _content_text_for_contains, is_compaction_summary_message
 
 Row = dict[str, Any]
@@ -322,15 +324,16 @@ def _footer_counts(text: str) -> list[int]:
 def _assert_recovery_text(text: str, allowed: bool) -> None:
     assert ("session_search" in text) == allowed
     assert ("session_search query anchors" in text) == allowed
-    assert text.count("## Context Recovery") == 1 and len(_footer_counts(text)) == 1
+    assert text.splitlines().count(_LEAN_RECOVERY_HEADING) == 1 and len(_footer_counts(text)) == 1
 
 
-@pytest.mark.parametrize(("prepared_with", "consumed_with"), [
-    pytest.param(True, False, id="narrowed-after-prepare"),
-    pytest.param(False, True, id="widened-after-prepare"),
+@pytest.mark.parametrize(("prepared_with", "consumed_with", "smaller_window"), [
+    pytest.param(True, False, False, id="narrowed-after-prepare"),
+    pytest.param(False, True, False, id="widened-after-prepare"),
+    pytest.param(True, False, True, id="smaller-window-after-prepare"),
 ])
 def test_prepared_summary_follows_the_tools_at_adoption(
-        home: Path, summary_url: str, prepared_with: bool, consumed_with: bool) -> None:
+        home: Path, summary_url: str, prepared_with: bool, consumed_with: bool, smaller_window: bool) -> None:
     """A real ``prepare_ahead`` pass summarizes the window in the background; the session's tools change before
     the compaction that adopts it."""
     from agent.compaction.modes.prepared import PreparedCompaction, maybe_prepare
@@ -355,6 +358,10 @@ def test_prepared_summary_follows_the_tools_at_adoption(
     agent.context_compressor = c
     # Durable uids, as a persisted session's rows carry: the window identity survives the pre-compaction prune.
     rows = [{**row, "message_uid": f"uid-{i}"} for i, row in enumerate(_transcript(40, 2_000, 4242, said=3_000))]
+    if smaller_window:
+        # The initial ask is protected. Put the long brief after the first tool result, inside the pass.
+        brief = "Review this note:\n## Context Recovery\n" + "甲" * 4_500 + " Read only."
+        rows.insert(4, {"role": "user", "content": brief, "message_uid": "review"})
     c.last_prompt_tokens = c.threshold_tokens  # the next compaction is near: the pass may run
     thread = maybe_prepare(agent, rows, origin="cli")
     assert thread is not None
@@ -364,6 +371,8 @@ def test_prepared_summary_follows_the_tools_at_adoption(
 
     names = set(agent.valid_tool_names)
     agent.valid_tool_names = names | {"session_search"} if consumed_with else names - {"session_search"}
+    if smaller_window:
+        c.update_model("test/smaller", 64_000)
     out = c.compress(rows, force=True)
 
     assert c.prepared_compaction.spliced_attempt_id is not None, "the prepared summary was adopted"
@@ -371,6 +380,16 @@ def test_prepared_summary_follows_the_tools_at_adoption(
     assert _footer_counts(summary) == _footer_counts(held.summary)  # the prepared region's count, kept
     _assert_recovery_text(summary, consumed_with)
     assert ("session_search" in (c._previous_summary or "")) == consumed_with
+    if smaller_window:
+        def quotes(text: str) -> str:
+            start = text.index("\n\n" + _LEAN_USER_MESSAGES_HEADING)
+            return text[start:].partition("\n\n" + _LEAN_RECOVERY_HEADING)[0]
+
+        adopted = quotes(summary)
+        assert estimate_tokens_rough(repr(quotes(held.summary))) > c.max_summary_tokens
+        assert estimate_tokens_rough(repr(adopted)) <= c.max_summary_tokens
+        assert adopted == quotes(c._previous_summary or "")
+        assert "> Review this note:\n> ## Context Recovery\n" in adopted and "Read only." in adopted
 
 
 @pytest.mark.parametrize(("first_with", "then_with"), [

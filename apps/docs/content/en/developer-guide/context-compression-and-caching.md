@@ -756,12 +756,19 @@ This covers the heading, quoted lines and precedence note. The model's narrative
 anchor index and recovery note have their own space. The same limit applies
 when Hermes falls back to a summary built without the model.
 
-If space is tight, Hermes keeps the brief and the latest request first and
-marks omitted text. Spoken lines stay whole. In the opening and newest
-quotes, Hermes can shorten typed text to make room for the last spoken line.
-Intervening messages can drop out. If even the shortest excerpts cannot fit
-together, the opening brief may also drop out of the next summary. A later
-correction in the narrative takes precedence even when its quote was dropped.
+Hermes checks the budget again when it uses a prepared summary. It can resize
+quotes in the current and previous formats. It skips this step for formats it
+doesn't recognize. Switching to a smaller model can shorten the quotes without
+another model call. The pass still covers the same turns, so the rest of the
+conversation may need more trimming.
+
+If space is tight, Hermes gives the opening brief and the newest request priority.
+Hermes can shorten typed text to keep a spoken correction whole. When trimming
+a voice note to the token budget, it keeps consecutive lines from the end.
+If a later note drops out, Hermes also omits older speech from the brief.
+Messages in between can drop out, and the brief itself can be omitted if even
+the shortest excerpts won't fit together. A later correction in the narrative
+takes precedence even when its quote was dropped.
 The update prompt asks the summarizer to condense older detail toward the same
 target a fresh summary has. The model-written body remains capped at twice that target.
 
