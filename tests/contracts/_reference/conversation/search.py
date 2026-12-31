@@ -1,6 +1,6 @@
 """In-memory reference ``SessionSearch`` repository (test fixture).
 
-It reads the rows the sessions and messages references store, plus rows planted through the fixture seam ``seed_session`` / ``seed_message`` (sessions in this module's own ``search`` table, messages through the transcript store), and runs the store's query routes over them: the sanitizer, the word route with its substring and OR-relaxed retries, the ``tool`` role substring route and the CJK routes, with the store's filters, order, paging, snippets and context windows. Word matching models the store's tokenizer (letters, digits and marks; case and Latin diacritics folded); substring matching models its trigram index (one-to-one case folding) and its LIKE scans (ASCII case folding, text read up to the first NUL). Relevance is not modelled: equal-rank rows keep id order.
+It reads the rows the sessions and messages references store, plus rows planted through the fixture seam ``seed_session`` / ``seed_message`` (sessions in this module's own ``search`` table, messages through the transcript store), and runs the store's query routes over them: the sanitizer, the word route with its substring and OR-relaxed retries, the ``tool`` role substring route and the CJK routes with their retry by character pairs, with the store's filters, order, paging, snippets and context windows. Word matching models the store's tokenizer (letters, digits and marks; case and Latin diacritics folded); substring matching models its trigram index (one-to-one case folding) and its LIKE scans (ASCII case folding, text read up to the first NUL). Relevance is not modelled on the index routes: equal-rank rows keep id order.
 
 Index administration: there is no derived index, so an admitted ``rebuild_search_index`` reports 0 indexes; ``search_index_rebuild_status`` reads a marker planted with ``seed_deferred_rebuild`` and the rebuild leaves it alone; ``retry_deferred_search_recovery`` is always False because nothing is ever deferred.
 """
@@ -12,6 +12,7 @@ import re
 import threading
 import unicodedata
 from dataclasses import dataclass
+from itertools import groupby
 from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 
 from persistence import MessageId, ProfileScope, RowVisibility, SessionId
@@ -38,6 +39,9 @@ _SPECIAL_RE = re.compile(r"""[+{}():"^@/#&|~\[\]<>,;!?$=\\']""")
 _QUOTED_RE = re.compile(r'"[^"]*"')
 _UNIT_RE = re.compile(r'"[^"]+"|\S+')
 _SNIPPET_TOKENS = 40
+_WIDE_PUNCTUATION_RE = re.compile(r"[^\w\x00-\x7f\u3099\u309a]+")
+_FULLWIDTH_UPPER = {code: code - 0x20 for code in range(0xFF41, 0xFF5B)}
+_FULLWIDTH_LOWER = {code - 0x20: code for code in _FULLWIDTH_UPPER}
 
 
 def _is_cjk(char: str) -> bool:
@@ -269,9 +273,12 @@ def _word_hits(phrase: _Phrase, text: str) -> list[tuple[int, int]]:
 
 
 def _substring_hits(phrase: _Phrase, text: str) -> list[tuple[int, int]]:
-    """Short operands use ASCII folding on the stored text, including past an embedded NUL."""
-    fold = _ascii_lower if len(phrase.text) < 3 else fold_chars
-    needle, haystack = fold(phrase.text), fold(text)
+    """Short words match the stored text in the same full-width cases as the CJK scan."""
+    if len(phrase.text) < 3:
+        word = _ascii_lower(phrase.text)
+        variants = {word, word.translate(_FULLWIDTH_UPPER), word.translate(_FULLWIDTH_LOWER)}
+        return [(m.start(), m.end()) for m in re.finditer("|".join(map(re.escape, variants)), _ascii_lower(text))]
+    needle, haystack = fold_chars(phrase.text), fold_chars(text)
     return [(m.start(), m.end()) for m in re.finditer(re.escape(needle), haystack)]
 
 
@@ -592,7 +599,7 @@ class InMemorySessionSearch:
             found = _tool_route(pool, text, sort, limit, offset)
         elif any(_is_cjk(char) for char in text):
             unindexed = bool(source_filter) and any(src in _TRIGRAM_EXCLUDED_SOURCES for src in source_filter or ())
-            found = _cjk_route(pool, text, unindexed, sort, limit, offset)
+            found = _cjk_route(pool, text, unindexed, sort, limit, offset, retry=left_live is None)
         else:
             try:
                 found = _word_route(pool, parse_query(text), sort, limit, offset)
@@ -664,14 +671,52 @@ def _tool_route(pool: list[_Row], text: str, sort: SearchSort, limit: int, offse
     return [(row, like_snippet(row.content, first)) for row in _page(_scanned(matched, sort), limit, offset)]
 
 
-def _indexed_cjk_route(pool: list[_Row], units: list[str], sort: SearchSort, limit: int, offset: int) -> list[tuple[_Row, Optional[str]]]:
+def _rank_terms(text: str) -> list[str]:
+    """The distinct non-operator words not preceded by ``NOT``, without punctuation (the CJK scan's rank terms)."""
+    words = _WIDE_PUNCTUATION_RE.sub(" ", text).split()
+    return list(dict.fromkeys(word for before, word in zip(["", *words], words)
+                              if word.upper() not in _OPERATORS and before.upper() != "NOT"))
+
+
+def _words_in(row: _Row, words: Sequence[str]) -> int:
+    """How many of *words* a LIKE column of the row holds (full-width letters also in all-upper or all-lower case)."""
+    spellings = ({word, word.translate(_FULLWIDTH_UPPER), word.translate(_FULLWIDTH_LOWER)} for word in words)
+    return sum(any(like_contains(column, term) for term in group for column in row.like_columns()) for group in spellings)
+
+
+def _pieces_retry(pool: list[_Row], units: list[str], sort: SearchSort, limit: int, offset: int) -> list[tuple[_Row, Optional[str]]]:
+    """CJK text without quoted CJK, a quoted phrase, OR or NOT that matched nothing: indexed rows holding all its non-CJK runs and, for
+    each CJK run between spaces and punctuation, more than half of its pairs of neighbouring characters (the first 16 of each in all)."""
+    if any(unit in {"OR", "NOT"} or (unit.startswith('"') and (" " in unit or any(map(_is_cjk, unit)))) for unit in units):
+        return []
+    raw = " ".join(unit.strip('"') for unit in units if unit != "AND")
+    terms = _WIDE_PUNCTUATION_RE.sub(" ", raw).split()
+    runs = ["".join(chars) for word in terms for _, chars in groupby(word, _is_cjk)]
+    pairs = list(dict.fromkeys((run, run[i : i + 2]) for run in runs if _is_cjk(run[0]) for i in range(len(run) - 1)))[:16]
+    words = list(dict.fromkeys(run for run in runs if not _is_cjk(run[0])))[:16]
+    if not pairs:
+        return []
+    short = [_Phrase(word, False) for word in words if len(word) < 3]
+    long = [word for word in words if len(word) >= 3]
+    held = {row.id: [run for run, pair in pairs if like_contains(row.content, pair)] for row in pool
+            if row.substring_indexed() and _words_in(row, long) == len(long)
+            and all(any(_substring_hits(term, col) for col in row.substring_columns()) for term in short)}
+    wanted = [run for run, _ in pairs]
+    matched = [row for row in pool if row.id in held and all(held[row.id].count(run) > wanted.count(run) // 2 for run in wanted)]
+    ordered = _scanned(matched, sort)
+    if sort is SearchSort.RELEVANCE:
+        ordered.sort(key=lambda r: len(held[r.id]), reverse=True)
+    return [(row, like_snippet(row.content, pairs[0][1])) for row in _page(ordered, limit, offset)]
+
+
+def _indexed_cjk_route(pool: list[_Row], units: list[str], sort: SearchSort, limit: int, offset: int) -> Optional[list[tuple[_Row, Optional[str]]]]:
     """Model Boolean matching independently of which terms the index can look up."""
     if any("\x00" in unit or unit == '""' for unit in units):
-        return []
+        return None
     try:
         tree = parse_query(" ".join(t if t in _OPERATORS or t.startswith('"') else f'"{t}"' for t in units))
     except QuerySyntaxError:
-        return []
+        return None
     if not any(t not in _OPERATORS and len(t.strip('"')) < 3 for t in units):
         return _substring_route(pool, tree, sort, limit, offset)
     positive = True
@@ -685,17 +730,23 @@ def _indexed_cjk_route(pool: list[_Row], units: list[str], sort: SearchSort, lim
     return [(row, like_snippet(row.content, units[0].strip('"'))) for row in _page(_scanned(matched, sort), limit, offset)]
 
 
-def _cjk_route(pool: list[_Row], text: str, unindexed: bool, sort: SearchSort, limit: int, offset: int) -> list[tuple[_Row, Optional[str]]]:
-    """CJK text: the substring index when every CJK word has three or more CJK characters, else any word by LIKE, newest first."""
+def _cjk_route(pool: list[_Row], text: str, unindexed: bool, sort: SearchSort, limit: int, offset: int, *, retry: bool) -> list[tuple[_Row, Optional[str]]]:
+    """CJK text: the substring index when every CJK word has three or more CJK characters (on a miss retried by character pairs, not for ``compacted_in_session``), else any
+    word by LIKE: for RELEVANCE rows with more of the words first, then (and for a date sort only) newest first."""
     cleaned = _strip_cjk_wildcards(text)
     raw = cleaned.strip('"').strip()
     tokens = _non_operator_tokens(raw)
     short = any(_count_cjk(token) < 3 for token in tokens if any(_is_cjk(char) for char in token))
     if _count_cjk(raw) >= 3 and not short and not unindexed:
-        return _indexed_cjk_route(pool, re.findall(r'"[^"]*"|[^\s"]+', cleaned), sort, limit, offset)
+        units = re.findall(r'"[^"]*"|[^\s"]+', cleaned)
+        found = _indexed_cjk_route(pool, units, sort, limit, offset)
+        if found is None or found or not retry:
+            return found or []
+        return _pieces_retry(pool, units, sort, limit, offset)
     terms = tokens or [raw]
-    matched = [row for row in pool if any(like_contains(column, term) for term in terms for column in row.like_columns())]
-    ordered = sorted(matched, key=lambda r: (r.timestamp, r.id), reverse=True)
+    ranked = _rank_terms(raw) if sort is SearchSort.RELEVANCE else []
+    matched = [row for row in pool if _words_in(row, terms)]
+    ordered = sorted(matched, key=lambda r: (_words_in(r, ranked), r.timestamp, r.id), reverse=True)
     return [(row, like_snippet(row.content, terms[0])) for row in _page(ordered, limit, offset)]
 
 

@@ -8,6 +8,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import groupby
 from typing import Any, Collection, Mapping, Optional, TypedDict
 from persistence.conversation.search import SenderScope
 from persistence.sqlite._state.common import fts_rebuild_admission
@@ -72,6 +73,7 @@ _FTS_OPERATORS = frozenset({"AND", "OR", "NOT"})
 _LIKE_TOKEN_RE = re.compile(r'"[^"]+"|\S+')
 
 
+_CJK_UNITS_RE = re.compile(r'"[^"]*"|[^\s"]+')
 _QUOTED_PHRASE_RE = re.compile(r'"[^"]*"')
 
 
@@ -79,11 +81,6 @@ _SEARCH_SELECT_TAIL = "m.timestamp, m.tool_name, s.source, s.model, s.started_at
 
 
 _LIKE_SNIPPET_SQL = "substr(m.content, max(1, instr(m.content, ?) - 40), 120) AS snippet"
-
-
-_LIKE_ANY_COLUMN_SQL = (
-    "(m.content LIKE ? ESCAPE '\\' OR m.tool_name LIKE ? ESCAPE '\\' OR m.tool_calls LIKE ? ESCAPE '\\')"
-)
 
 
 _LIKE_COALESCED_COLUMN_SQL = (
@@ -113,6 +110,15 @@ FROM target t JOIN messages m ON m.id IN (
 ORDER BY t.id, m.timestamp, m.id"""
 
 
+# Punctuation outside ASCII (``？``, ``、``, ``「``) separates words; the sanitizer already strips the ASCII kind. U+3099 and
+# U+309A are the combining kana voicing marks, part of a word.
+_WIDE_PUNCTUATION_RE = re.compile(r"[^\w\x00-\x7f\u3099\u309a]+")
+
+
+# Character pairs (and other words) of an unmatched CJK phrase one retry scan looks for; each is a LIKE per message.
+_MAX_PHRASE_PIECES = 16
+
+
 _CJK_RANGES = (
     (0x4E00, 0x9FFF), (0x3400, 0x4DBF), (0x20000, 0x2A6DF), (0x3000, 0x303F), (0x3040, 0x309F),
     (0x30A0, 0x30FF), (0xAC00, 0xD7AF),
@@ -135,8 +141,51 @@ def _quote_fts_tokens(raw_query: str) -> str:
 
 
 def _like_params(term: str) -> list[str]:
-    """One ``%term%`` bind per column of ``_LIKE_ANY_COLUMN_SQL``."""
+    """One ``%term%`` bind per column of ``_LIKE_COALESCED_COLUMN_SQL``."""
     return [f"%{_escape_like(term)}%"] * 3
+
+
+def _rank_tokens(raw_query: str) -> list[str]:
+    """The distinct words the any-word CJK scan ranks by, without punctuation: a ``NOT``-ed token still matches
+    (that scan ignores operators) but must not lift a row above the ones that lack it."""
+    tokens, negate = [], False
+    for tok in _WIDE_PUNCTUATION_RE.sub(" ", raw_query).split():
+        if tok.upper() in _FTS_OPERATORS:
+            negate = tok.upper() == "NOT"
+            continue
+        if not negate and tok not in tokens:
+            tokens.append(tok)
+        negate = False
+    return tokens
+
+
+_FULLWIDTH_UPPER = {cp: cp - 0x20 for cp in range(0xFF41, 0xFF5B)}
+_FULLWIDTH_LOWER = {cp - 0x20: cp for cp in _FULLWIDTH_UPPER}
+
+
+def _fullwidth_spellings(term: str) -> tuple[str, ...]:
+    return tuple(dict.fromkeys((term, term.translate(_FULLWIDTH_UPPER), term.translate(_FULLWIDTH_LOWER))))
+
+
+def _like_any_column(term: str) -> tuple[str, list[str]]:
+    """Predicate + binds for *term* in any searched column. LIKE folds the case of ASCII letters only, so a
+    term with full-width letters (``ＡＰＩキー``) is also tried in full-width upper and lower case."""
+    spellings = _fullwidth_spellings(term)
+    return (f"({' OR '.join([_LIKE_COALESCED_COLUMN_SQL] * len(spellings))})",
+            [bind for spelling in spellings for bind in _like_params(spelling)])
+
+
+def _phrase_pieces(raw_query: str) -> tuple[list[list[str]], list[str]]:
+    """``(pairs of each CJK word, words)`` of CJK text: every two neighbouring CJK characters, and the runs of other characters."""
+    text = _WIDE_PUNCTUATION_RE.sub(" ", raw_query.replace('"', " "))
+    runs = ["".join(chars) for token in text.split() for _, chars in groupby(token, _contains_cjk)]
+    words = [run for run in runs if not _contains_cjk(run)]
+    groups, room = [], _MAX_PHRASE_PIECES
+    for run in dict.fromkeys(run for run in runs if _contains_cjk(run) and len(run) > 1):
+        if pairs := list(dict.fromkeys(run[i:i + 2] for i in range(len(run) - 1)))[:room]:
+            groups.append(pairs)
+            room -= len(pairs)
+    return groups, list(dict.fromkeys(words))[:_MAX_PHRASE_PIECES]
 
 
 def _strip_cjk_wildcards(raw_query: str) -> str:
@@ -514,10 +563,17 @@ class _IndexQuery:
 _STORED_SUBSTRING = "(instr(lower(coalesce(m.content, '')), lower(?)) OR instr(lower(coalesce(m.tool_name, '')), lower(?)))"
 
 
+def _stored_substring(term: str) -> tuple[str, list[str]]:
+    """Literal search of the two trigram columns, including text after an embedded NUL."""
+    spellings = _fullwidth_spellings(term)
+    return (f"({' OR '.join([_STORED_SUBSTRING] * len(spellings))})",
+            [value for spelling in spellings for value in (spelling, spelling)])
+
+
 def _cjk_index_query(query: str) -> Optional[_IndexQuery]:
     """FTS5 cannot match a one- or two-character operand. Keep mandatory long
     terms in MATCH and apply the remaining Boolean expression on the same rows."""
-    tokens = re.findall(r'"[^"]*"|[^\s"]+', query)
+    tokens = _CJK_UNITS_RE.findall(query)
     if "\x00" in query or '""' in tokens:
         return None
 
@@ -557,9 +613,9 @@ def _cjk_index_query(query: str) -> Optional[_IndexQuery]:
         # A capped query can still exceed SQLite's 1,000-level expression limit.
         stored = list(dict.fromkeys(t for t in terms if t not in indexed))
         for start in range(0, len(stored), 32):
-            chunk = stored[start:start + 32]
-            checks.append("(" + " AND ".join([_STORED_SUBSTRING] * len(chunk)) + ")")
-            params.extend(value for term in chunk for value in (term, term))
+            predicates, bindings = zip(*map(_stored_substring, stored[start:start + 32]))
+            checks.append("(" + " AND ".join(predicates) + ")")
+            params.extend(value for binding in bindings for value in binding)
         if checks:
             if clauses:
                 clauses.append("OR" if op == "OR" else "AND")
@@ -721,14 +777,14 @@ def _match_rows(holder: StoreHolder, plan: _IndexQuery, order_by_sql: str, *, fa
 
 
 def _like_rows(holder: StoreHolder, predicate: str, params: list, anchor: str, *, order_by_sql: str,
-               limit: int, offset: int, **filters) -> list[dict[str, Any]]:
+               limit: int, offset: int, order_params: Collection[Any] = (), **filters) -> list[dict[str, Any]]:
     """Canonical-table LIKE scan; the snippet anchor is the first binding."""
 
     def read(conn):
         where, args = [f"({predicate})"], params.copy()
         projection = _search_filter_clauses(conn, where, args, **filters)
         sql = _search_select_sql(_LIKE_SNIPPET_SQL, "messages m", where, order_by_sql, "LIMIT ? OFFSET ?", projection)
-        return conn.execute(sql, [anchor, *args, limit, offset]).fetchall()
+        return conn.execute(sql, [anchor, *args, *order_params, limit, offset]).fetchall()
 
     return [dict(row) for row in holder._read_retrying_ioerr(read)]
 
@@ -910,7 +966,7 @@ def _search_messages_impl(
     """FTS5 search across session messages (keywords, ``"phrases"``, AND/OR/NOT, ``prefix*``).
     Returns snippet + session metadata + 1-message context per hit; ``fields`` selects a
     projection. ``sort``: None = BM25 rank; "newest"/"oldest" = timestamp then rank (the
-    CJK LIKE fallback ignores it). Rewound rows (``active=0, compacted=0``) are excluded
+    CJK LIKE fallback ranks by words matched for None, else orders newest first). Rewound rows (``active=0, compacted=0``) are excluded
     by default; compaction-archived rows ARE included; ``include_inactive`` = every row.
     ``after_ts``/``before_ts`` bound ``sessions.started_at`` on every route (FTS5, CJK,
     trigram, LIKE fallback); so does ``session_ids`` (search
@@ -1114,7 +1170,9 @@ def _search_cjk(holder: StoreHolder, query: str, wants_unindexed_rows: bool, rou
     """CJK routing: the unicode61 table splits CJK into single characters (false positives,
     missed phrases). Trigram serves >=3 CJK chars per token unless the query wants rows it
     excludes (role='tool', cron/subagent sources); everything else is a LIKE substring scan
-    with one clause per non-operator token so "广西 OR 桂林 OR 漓江" matches each term."""
+    with one clause per non-operator token so "广西 OR 桂林 OR 漓江" matches each term.
+    Nearly every recent row holds one of several common two-character words, so the default sort
+    puts rows with more of the words first (#161060)."""
     cleaned = _strip_cjk_wildcards(query)
     if _trigram_route_ok(holder, cleaned) and not wants_unindexed_rows:
         plan = _cjk_index_query(cleaned)
@@ -1122,13 +1180,57 @@ def _search_cjk(holder: StoreHolder, query: str, wants_unindexed_rows: bool, rou
             return []
         matches = _match_rows(holder, plan, fail_open="Trigram", **route)
         if matches is not None:
-            return matches
+            return matches or _search_cjk_pieces(holder, cleaned, route)
     raw_query = cleaned.strip('"').strip()
     non_op_tokens = _non_operator_tokens(raw_query) or [raw_query]
-    like_params: list = [p for tok in non_op_tokens for p in _like_params(tok)]
-    predicate = " OR ".join([_LIKE_ANY_COLUMN_SQL] * len(non_op_tokens))
-    like_route: _SearchRoute = {**route, "order_by_sql": "ORDER BY m.timestamp DESC"}
-    return _like_rows(holder, predicate, like_params, non_op_tokens[0], **like_route)
+    clauses, binds = zip(*map(_like_any_column, non_op_tokens))
+    ranked = _rank_tokens(raw_query) if route["order_by_sql"] == _FTS_RANK_ORDER_BY else []
+    order_by, rank_params = "ORDER BY m.timestamp DESC", []
+    if len(ranked) > 1:
+        rank_clauses, rank_binds = zip(*map(_like_any_column, ranked))
+        order_by = f"ORDER BY {' + '.join(rank_clauses)} DESC, m.timestamp DESC, m.id DESC"
+        rank_params = [p for group in rank_binds for p in group]
+    # instr() for the snippet uses the first search token.
+    return _scan_cjk(holder, non_op_tokens[0], [f"({' OR '.join(clauses)})"], [p for group in binds for p in group],
+                     order_by, rank_params, route)
+
+
+def _search_cjk_pieces(holder: StoreHolder, query: str, route: _SearchRoute) -> list[dict[str, Any]]:
+    """Retry for CJK text that matched nothing as written. Chinese and Japanese put no spaces between words, so
+    ``数据库迁移`` is one token and misses a message saying ``数据库的迁移``. Rows the trigram index covers match when they
+    hold more than half of the character pairs of each CJK word, most pairs first, and all other words. Quoted CJK text,
+    a quoted phrase and OR/NOT are exact; the sanitizer's own quotes (``"config.yaml"``) hold neither CJK nor a space."""
+    units = _CJK_UNITS_RE.findall(query)
+    if (route["compacted_in_session"] is not None
+            or any(_contains_cjk(quoted) or " " in quoted for quoted in _QUOTED_PHRASE_RE.findall(query))
+            or any(unit in {"OR", "NOT"} for unit in units)):
+        return []
+    # Remove operators before unquoting so that a literal "OR" still has to occur in the row.
+    groups, words = _phrase_pieces(" ".join(unit for unit in units if unit != "AND"))
+    if not groups:
+        return []
+    holds = "(m.content LIKE ? ESCAPE '\\')"
+    held = " + ".join([holds] * sum(map(len, groups)))
+    enough = [f"({' + '.join([holds] * len(pairs))}) > {len(pairs) // 2}" for pairs in groups]
+    pair_binds = [f"%{_escape_like(pair)}%" for pairs in groups for pair in pairs]
+    # Check short words after splitting at punctuation. A tool-call argument alone cannot satisfy them.
+    word_checks = [_stored_substring(word) if len(word) < 3 else _like_any_column(word) for word in words]
+    word_clauses, word_binds = zip(*word_checks) if word_checks else ((), ())
+    by_rank = route["order_by_sql"] == _FTS_RANK_ORDER_BY
+    direction = "ASC" if route["order_by_sql"] == _FTS_ORDER_BY["oldest"] else "DESC"
+    # The role test comes first: tool rows are the longest text and no candidates.
+    where = ["m.role <> 'tool'", *word_clauses, *enough, fts_trigram_session_sql("s")]
+    return _scan_cjk(
+        holder, groups[0][0], where, [*(bind for binds in word_binds for bind in binds), *pair_binds],
+        f"ORDER BY {f'{held} DESC, ' if by_rank else ''}m.timestamp {direction}, m.id {direction}",
+        pair_binds if by_rank else [], route)
+
+
+def _scan_cjk(holder: StoreHolder, snippet_term: str, where: list[str], params: list[Any], order_by: str,
+              order_params: list[Any], route: _SearchRoute) -> list[dict[str, Any]]:
+    """One stored-row scan of a CJK route, with the route's filters and page."""
+    scan: _SearchRoute = {**route, "order_by_sql": order_by}
+    return _like_rows(holder, " AND ".join(where), params, snippet_term, order_params=order_params, **scan)
 
 
 def search_sessions_by_id(

@@ -203,6 +203,40 @@ def test_long_cjk_text_matches_substrings_of_indexed_rows(backend, scope_a):
     assert set(ids(backend, scope_a, "桂林")) == {rows[2], rows[6], rows[7], child, *seeded.values()}
 
 
+def test_cjk_search_prefers_rows_with_every_word_and_finds_words_that_are_apart(backend, scope_a):
+    rows = seed_rows(backend, scope_a, "cjk-words", [
+        ("user", "我们讨论了项目的预算问题"), ("user", "项目今天开会"), ("user", "这个项目延期"), ("user", "数据库的迁移方案"),
+        ("user", "数据整理"), ("user", "新しいＡＰＩキー"), ("tool", "数据库的迁移日志", "terminal"),
+    ])
+    found = lambda query, **kwargs: [rows.index(i) for i in ids(backend, scope_a, query, **kwargs)]
+    # CONTRACT: several short words rank rows by how many they hold, once per word; a date sort stays newest first.
+    assert found("项目 预算") == found("项目 项目 预算") == [0, 2, 1]
+    assert found("项目 NOT 预算") == [2, 1, 0]
+    assert found("项目 预算", limit=1) == [0] and found("项目 预算", sort=SearchSort.NEWEST, limit=1) == [2]
+    # CONTRACT: text that matches nothing as written is retried by its character pairs over indexed rows; quoted text is not.
+    assert found("数据库迁移") == [3] and found("项目预算", sort=OLDEST) == [0]
+    assert found('"数据库迁移"') == found("数据库迁移 OR 会议记录") == found("数据分析") == found("数据库迁移v2") == []
+    # CONTRACT: full-width letters match in either case.
+    assert found("ａｐｉキー") == found("ＡＰＩキー") == [5]
+
+
+def test_cjk_retry_and_rank_treat_punctuation_as_a_boundary_and_need_every_word(backend, scope_a):
+    rows = seed_rows(backend, scope_a, "cjk-marks", [
+        ("user", "明日の天気は晴れです"), ("user", "数据库的迁移 config.yaml"), ("user", "数据库迁移方案已完成"), ("user", "ＡＰＩ数据库的部署"),
+        ("user", "项目的预算"), ("user", "项目？！"),
+    ])
+    found = lambda query, **kwargs: [rows.index(i) for i in ids(backend, scope_a, query, **kwargs)]
+    # CONTRACT: punctuation is never a required word, part of a pair or a ranked word.
+    assert found("明日の天気は？") == [0] and found("「数据库迁移」") == found("数据库迁移！") == [2, 1]
+    assert found("项目 预算 ？ ！", limit=1) == [4]
+    # CONTRACT: every word counts by itself, whatever separates them, and in either full-width case.
+    assert found("数据库迁移方案 预算表") == found("数据库迁移方案、预算表") == []
+    assert found("ａｐｉ数据库部署") == [3]
+    # CONTRACT: a filename is a word like any other; quoted CJK text and quoted phrases stay exact.
+    assert found("数据库迁移 config.yaml") == [1]
+    assert found('"数据库迁移" config.yaml') == found('数据库迁移 "yaml config"') == []
+
+
 def test_short_terms_beside_long_cjk_words_keep_the_boolean_expression(backend, scope_a):
     rows = seed_rows(backend, scope_a, "mixed", [
         ("user", "向量数据库 and ai"), ("user", "向量数据库"), ("user", "AI"), ("user", "other"),
@@ -270,6 +304,41 @@ def test_mixed_cjk_search_checks_index_scope_before_paging(backend, scope_a):
     assert ids(backend, scope_a, "向量数据库 OR AI", session_ids=[]) == []
 
 
+def test_cjk_pair_retry_still_requires_the_short_operand_before_paging(backend, scope_a):
+    rows = seed_rows(backend, scope_a, "retry", [
+        ("user", "数据库的迁移 ai"), ("user", "数据库的迁移，数据库的备份"), ("assistant", "数据库的迁移", "use_AI"),
+    ])
+    backend.open(scope_a).search.seed_message("retry", "assistant", "数据库的迁移", timestamp=T0 + 8, tool_calls=(
+        {"id": "c1", "type": "function", "function": {"name": "AI", "arguments": "{}"}},))
+    # CONTRACT: the CJK word may be split, but AI must still be in the content or tool name.
+    for query in ("数据库迁移 AND AI", "数据库迁移 AI ？", "数据库迁移* AND* AI？*"):
+        assert ids(backend, scope_a, query, sort=OLDEST) == [rows[0], rows[2]], query
+    assert ids(backend, scope_a, "数据库迁移 AI", sort=NEWEST, limit=1) == rows[2:]
+    assert ids(backend, scope_a, '"数据库迁移" AND AI') == []
+    assert ids(backend, scope_a, "数据库迁移 NOT AI") == []
+    assert ids(backend, scope_a, '数据库迁移 NOT"AI"') == []
+    assert ids(backend, scope_a, "数据库迁移 AND AND AI") == []
+    # Search boxes append a star to every word. An operator must still prevent the retry.
+    assert ids(backend, scope_a, "数据库迁移* NOT* 数据库*") == []
+    assert ids(backend, scope_a, "数据库迁移* OR* 数据库备份*") == []
+    # A quoted operator is a word. Dropping it would admit every row above.
+    literal = backend.open(scope_a).search.seed_message("retry", "user", "数据库的迁移 or", timestamp=T0 + 9)
+    assert ids(backend, scope_a, '数据库迁移 AND "OR"') == [literal]
+    assert ids(backend, scope_a, '数据库迁移 "NOT"') == []
+
+
+def test_mixed_cjk_short_words_keep_full_width_case_variants(backend, scope_a):
+    rows = seed_rows(backend, scope_a, "width", [
+        ("user", "数据库迁移 ａｉ"), ("user", "数据库迁移 ＡＩ"), ("user", "数据库迁移"),
+        ("user", "数据库的部署 ａｉ"), ("user", "数据库的部署 ＡＩ"), ("user", "数据库的部署"),
+    ])
+    # CONTRACT: the short word must be present, in either case, even on a retry.
+    assert ids(backend, scope_a, "数据库迁移 AND ＡＩ", sort=OLDEST) == rows[:2]
+    assert ids(backend, scope_a, "数据库迁移 NOT ａｉ") == rows[2:3]
+    assert ids(backend, scope_a, "数据库部署 ＡＩ", sort=OLDEST) == rows[3:5]
+    assert ids(backend, scope_a, "数据库部署 ？", sort=OLDEST) == rows[3:]
+
+
 # ── search_messages: filters, order and paging ────────────────────────────────
 
 
@@ -313,6 +382,10 @@ def test_session_scope_and_rows_that_left_one_session(backend, scope_a):
     for roles, expected in ((["user", "assistant"], rows["user"]), (["tool"], rows["tool"])):
         assert set(ids(backend, scope_a, "scopeterm", role_filter=roles, compacted_in_session="own")) == set(expected)
     assert live not in ids(backend, scope_a, "scopeterm", role_filter=["user"], compacted_in_session="own")
+    # CONTRACT: it matches text as written; the retry by character pairs is for the ordinary search.
+    apart = seed("own", "user", "数据库的迁移", timestamp=T0 + 1, visibility=RowVisibility.COMPACTION_ARCHIVED)
+    assert ids(backend, scope_a, "数据库迁移") == ids(backend, scope_a, "数据库的迁移", compacted_in_session="own") == [apart]
+    assert ids(backend, scope_a, "数据库迁移", compacted_in_session="own") == []
     # CONTRACT: the original stays reachable once its rewritten copy is itself compaction-archived.
     seed("own", "tool", "scopeterm second body", timestamp=T0 + 8, tool_name="terminal",
          visibility=RowVisibility.REWOUND, message_uid="u-gone")
