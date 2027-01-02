@@ -258,6 +258,36 @@ def brief_after_gap(brief: CarriedQuote, skipped: Sequence[CarriedQuote]) -> Car
     return brief
 
 
+def _fit_short_neighbor(
+    quotes: list[CarriedQuote], blocks: list[str], count: int, opening: list[str], budget: int,
+) -> list[str] | None:
+    """Shorten a paste to retain the short request immediately before it, even across a voice call.
+
+    The cut may land in the paste or just after it. Keep every newer request and the
+    opening's allowance intact. A second large paste must never displace the first.
+    """
+    # Start with the pair containing the voice note at the cut. Either paste can
+    # itself have a transcript, which must survive in full when we shorten the text.
+    boundary_has_speech = split_spoken_lines(quotes[count].text)[1]
+    for i in ((count - 1, count) if boundary_has_speech else (count, count - 1)):
+        if i < 0 or i + 1 >= len(quotes):
+            continue
+        paste, earlier = quotes[i:i + 2]
+        typed, lines = split_spoken_lines(earlier.text)
+        words = "\n".join([typed, *lines])
+        # Compare the user's words to the cost of an omission marker. Count labels and
+        # the voice header when fitting the actual section, just like any other quote.
+        if _cost(words) <= _cost(_elision_marker(len(words), len(words))):
+            head, after = blocks[:i], [blocks[i + 1], *opening]
+            fitted = _fit_one(paste, head, after, budget, keep_speech=True)
+            if fitted and _cost(fitted[0]) > _cost(blocks[i + 1]):
+                return head + fitted + after
+        if i == count and lines:
+            # Give the last spoken correction first claim before trying another typed pair.
+            break
+    return None
+
+
 def _fit_recent(quotes: list[CarriedQuote], brief: CarriedQuote, budget: int) -> list[str]:
     blocks = [_block(q, q.text) for q in quotes]
 
@@ -274,6 +304,8 @@ def _fit_recent(quotes: list[CarriedQuote], brief: CarriedQuote, budget: int) ->
         opening, count = prefix(brief)
     if count == len(blocks):
         return blocks + _fit_one(brief, blocks, [], budget)
+    if kept := _fit_short_neighbor(quotes, blocks, count, opening, budget):
+        return kept
     recent = blocks[:count]
     boundary = quotes[count]
     if not split_spoken_lines(boundary.text)[1]:
